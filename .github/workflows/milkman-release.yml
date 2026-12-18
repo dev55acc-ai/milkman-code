@@ -1,0 +1,119 @@
+name: milkman-release
+
+# Builds the MilkMan Code CLI and TUI (the Bun-compiled OpenCode client) for the
+# platforms the installers download, and attaches the archives to a v* tag.
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: ${{ matrix.target }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - linux-x64
+          - linux-arm64
+          - linux-x64-musl
+          - linux-arm64-musl
+          - darwin-arm64
+          - darwin-x64
+          - windows-x64
+          - windows-arm64
+    steps:
+      - name: Check out
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Bun
+        uses: ./.github/actions/setup-bun
+        with:
+          bun-version: 1.4.4
+          cache: "false"
+
+      - name: Build CLI
+        working-directory: packages/cli
+        env:
+          OPENCODE_TARGET: ${{ matrix.target }}
+          BUN_COMPILE_RELEASE: bun-v1.4.4
+          GITHUB_TOKEN: ${{ github.token }}
+        run: bun run build -- --skip-web-ui
+
+      - name: Package milkman and opencode
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          if [[ "$TARGET" == windows-* ]]; then
+            bin="$(find packages/cli/dist -type f -name opencode.exe -print -quit)"
+            test -n "$bin"
+            stage="$(mktemp -d)"
+            cp "$bin" "$stage/milkman.exe"
+            cp "$bin" "$stage/opencode.exe"
+            python3 -c 'import sys, zipfile; from pathlib import Path; stage, archive = Path(sys.argv[1]), Path(sys.argv[2]); zipped = zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_DEFLATED); [zipped.write(stage / name, name) for name in ("milkman.exe", "opencode.exe")]; zipped.close()' "$stage" "milkman-${TARGET}.zip"
+          else
+            bin="$(find packages/cli/dist -type f -name opencode -print -quit)"
+            test -n "$bin"
+            stage="$(mktemp -d)"
+            cp "$bin" "$stage/milkman"
+            cp "$bin" "$stage/opencode"
+            chmod +x "$stage/milkman" "$stage/opencode"
+            tar -C "$stage" -czf "milkman-${TARGET}.tar.gz" milkman opencode
+          fi
+
+      - name: Upload archive
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: milkman-${{ matrix.target }}
+          path: milkman-${{ matrix.target }}.*
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - name: Download archives
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Checksums
+        run: |
+          set -euo pipefail
+          cd dist
+          sha256sum -- * > SHA256SUMS
+
+      - name: Attach archives to the tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag="${GITHUB_REF_NAME}"
+          files=(dist/*)
+          printf '%s\n' \
+            "MilkMan Code ${tag}" \
+            "" \
+            "Each archive contains the milkman and opencode CLI/TUI binaries for that platform." \
+            "Install with install.sh (macOS/Linux) or install.ps1 (Windows), then run: milkman auth login" \
+            "" \
+            "Or connect with well-known discovery: opencode auth login https://milkmaninc.com" \
+            > notes.md
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release upload "$tag" "${files[@]}" --clobber
+          else
+            gh release create "$tag" "${files[@]}" --title "MilkMan Code ${tag}" --notes-file notes.md
+          fi

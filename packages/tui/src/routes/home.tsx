@@ -1,3 +1,4 @@
+import { productHost, productName } from "@opencode/util/brand"
 import { Prompt, type PromptRef } from "../component/prompt"
 import { createEffect, createMemo, createSignal, onMount, Show, untrack } from "solid-js"
 import { Logo } from "../component/logo"
@@ -32,6 +33,7 @@ export function Home() {
   const data = useData()
   const location = useLocation()
   const dimensions = useTerminalDimensions()
+  const theme = useTheme()
   const [logoWidth, setLogoWidth] = createSignal(0)
   // Global MCP elicitations can arrive without a session route, so keep them reachable from Home.
   const currentLocation = () => route.location ?? data.location.default()
@@ -98,6 +100,14 @@ export function Home() {
           }}
         >
           <Logo />
+        </box>
+        <box flexShrink={0} alignItems="center" marginTop={1}>
+          <text fg={theme.text.base} selectable={false}>
+            {productName}
+          </text>
+          <text fg={theme.text.muted} selectable={false}>
+            {productHost}
+          </text>
         </box>
         <box height={1} flexShrink={0} />
         <UpdateNotification width={logoWidth()} />

@@ -1,6 +1,7 @@
 import { intro, log, outro, select, spinner, text } from "@clack/prompts"
 import { Effect, Option } from "effect"
 import type { FormAnswer, IntegrationInfo, OpenCodeClient } from "@opencode/client"
+import { cliName, defaultAuthTarget } from "../../../brand"
 import { Commands } from "../../commands"
 import { Runtime } from "../../../framework/runtime"
 import { selectIntegration, type IntegrationChoice } from "../../../ui/integration-picker"
@@ -19,21 +20,22 @@ import {
 } from "./shared"
 
 const integrationPriority = new Map([
-  ["opencode-go", 0],
-  ["opencode", 1],
-  ["google-ai-plan", 2],
-  ["openai", 3],
-  ["anthropic", 4],
-  ["claude-agent", 5],
-  ["github-copilot", 6],
-  ["google", 7],
+  ["milkman", 0],
+  ["opencode-go", 1],
+  ["opencode", 2],
+  ["google-ai-plan", 3],
+  ["openai", 4],
+  ["anthropic", 5],
+  ["claude-agent", 6],
+  ["github-copilot", 7],
+  ["google", 8],
 ])
 
 export default Runtime.handler(
   Commands.commands.auth.commands.login,
   Effect.fn("cli.auth.login")((input) =>
     login({
-      target: Option.getOrUndefined(input.target),
+      target: defaultAuthTarget(cliName(), Option.getOrUndefined(input.target)),
       method: Option.getOrUndefined(input.method),
       answer: input.answer,
     }).pipe(handlePromptErrors),

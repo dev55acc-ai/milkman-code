@@ -12,7 +12,7 @@ export default definePty({
   steps: [
     { until: { screen: "Demo Model" }, settle: 500, timeout: 30_000 },
     { keys: "hello", until: { screen: "hello" }, settle: 200 },
-    { keys: "\r", until: { osc: "OC | README.md onboarding token" }, settle: 500, checkpoint: "renamed" },
+    { keys: "\r", until: { osc: "MM | README.md onboarding token" }, settle: 500, checkpoint: "renamed" },
     // One Ctrl+C on the empty prompt exits, as in title-untitled.
     { keys: "\x03", until: { screen: "Continue" }, settle: 300, checkpoint: "epilogue", timeout: 10_000 },
   ],
