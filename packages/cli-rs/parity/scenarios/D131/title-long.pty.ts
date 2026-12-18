@@ -11,7 +11,7 @@ export default definePty({
   steps: [
     { until: { screen: "Demo Model" }, settle: 500, timeout: 30_000 },
     { keys: "hello", until: { screen: "hello" }, settle: 200 },
-    { keys: "\r", until: { osc: "OC | Investigate the flaky reconnect test …" }, settle: 500 },
+    { keys: "\r", until: { osc: "MM | Investigate the flaky reconnect test …" }, settle: 500 },
   ],
   // As in title-renamed, TS sends the same title again on each change and Rust only a change: the logs differ.
   osc: [],

@@ -1,116 +1,75 @@
 <p align="center">
-  <a href="https://opencode.ai">
-    <picture>
-      <source srcset=".github/assets/logo-ornate-dark.svg" media="(prefers-color-scheme: dark)">
-      <source srcset=".github/assets/logo-ornate-light.svg" media="(prefers-color-scheme: light)">
-      <img src=".github/assets/logo-ornate-light.svg" alt="OpenCode logo">
-    </picture>
+  <a href="https://milkmaninc.com">
+    <img src=".github/assets/logo-ornate-light.svg" alt="MilkMan Code">
   </a>
 </p>
-<p align="center">The open source AI coding agent.</p>
-<p align="center">
-  <a href="https://opencode.ai/discord"><img alt="Discord" src="https://img.shields.io/discord/1391832426048651334?style=flat-square&label=discord" /></a>
-  <a href="https://www.npmjs.com/package/@opencode/cli"><img alt="npm" src="https://img.shields.io/npm/v/@opencode/cli?style=flat-square" /></a>
-  <a href="https://github.com/anomalyco/opencode/actions/workflows/release.yml"><img alt="Build status" src="https://img.shields.io/github/actions/workflow/status/anomalyco/opencode/release.yml?style=flat-square&branch=dev" /></a>
-</p>
 
-<p align="center">
-  <a href="README.md">English</a> |
-  <a href="README.zh.md">简体中文</a> |
-  <a href="README.zht.md">繁體中文</a> |
-  <a href="README.ko.md">한국어</a> |
-  <a href="README.de.md">Deutsch</a> |
-  <a href="README.es.md">Español</a> |
-  <a href="README.fr.md">Français</a> |
-  <a href="README.it.md">Italiano</a> |
-  <a href="README.da.md">Dansk</a> |
-  <a href="README.ja.md">日本語</a> |
-  <a href="README.pl.md">Polski</a> |
-  <a href="README.ru.md">Русский</a> |
-  <a href="README.bs.md">Bosanski</a> |
-  <a href="README.ar.md">العربية</a> |
-  <a href="README.no.md">Norsk</a> |
-  <a href="README.br.md">Português (Brasil)</a> |
-  <a href="README.th.md">ไทย</a> |
-  <a href="README.tr.md">Türkçe</a> |
-  <a href="README.uk.md">Українська</a> |
-  <a href="README.bn.md">বাংলা</a> |
-  <a href="README.gr.md">Ελληνικά</a> |
-  <a href="README.vi.md">Tiếng Việt</a>
-</p>
+<p align="center"><b>MilkMan Code</b> is the official CLI and TUI coding agent for <a href="https://milkmaninc.com">MilkMan AI</a>.</p>
 
-[![OpenCode Terminal UI](services/site/public/v1/docs/assets/lander/screenshot.png)](https://opencode.ai)
+MilkMan Code is a fork of [OpenCode](https://github.com/anomalyco/opencode) by Anomaly. It is distributed under the MIT License. The original copyright notice is preserved in [LICENSE](./LICENSE):
 
----
+> Copyright (c) 2025 opencode
 
-### Installation
+## Install
+
+macOS and Linux:
 
 ```bash
-# YOLO
-curl -fsSL https://opencode.ai/v2/install | bash
-
-# Package managers
-npm i -g @opencode/cli@latest      # or bun/pnpm/yarn
-brew install anomalyco/tap/opencode-v2 # macOS and Linux (recommended, always up to date)
-brew install opencode              # macOS and Linux (official brew formula, updated less)
-sudo pacman -S opencode            # Arch Linux (Stable)
-paru -S opencode-beta              # Arch Linux (Latest from AUR)
-mise use -g opencode               # Any OS
-nix run github:anomalyco/opencode  # Nix
+curl -fsSL https://raw.githubusercontent.com/dev55acc-ai/milkman-code/dev/install.sh | bash
 ```
 
-> [!TIP]
-> Remove versions older than 0.1.x before installing.
+Windows (PowerShell):
 
-### Desktop App (BETA)
+```powershell
+irm https://raw.githubusercontent.com/dev55acc-ai/milkman-code/dev/install.ps1 | iex
+```
 
-OpenCode is also available as a desktop application. Download it from [opencode.ai/download](https://opencode.ai/download).
-
-| Platform              | Download                           |
-| --------------------- | ---------------------------------- |
-| macOS (Apple Silicon) | `opencode-desktop-mac-arm64.dmg`   |
-| macOS (Intel)         | `opencode-desktop-mac-x64.dmg`     |
-| Windows               | `opencode-desktop-win-x64.exe`     |
-| Linux                 | `.deb`, `.rpm`, or `.AppImage`     |
+Both scripts install the `milkman` and `opencode` commands and can save `MILKMAN_API_KEY`. Pass a key without a prompt:
 
 ```bash
-# macOS (Homebrew)
-brew install --cask opencode-desktop
+MILKMAN_API_KEY=... bash install.sh
 ```
 
-To build OpenCode (Rune) from source or try `dev` desktop builds, see [`packages/desktop`](./packages/desktop).
+```powershell
+./install.ps1 -ApiKey $env:MILKMAN_API_KEY
+```
 
-#### Installation Directory
+## Authenticate
 
-The install script installs OpenCode to `$HOME/.opencode/bin`.
+The built-in `milkman` provider talks to `https://milkmaninc.com/api/v1` (OpenAI-compatible). It reads `MILKMAN_API_KEY` and, once a key is present, loads models from `GET /v1/models`. Until that list answers, MilkMan Code offers the fallback models `milkman` and `milkman-fast`.
 
-### Agents
+```bash
+milkman auth login
+# or, via the well-known OpenCode discovery document
+opencode auth login https://milkmaninc.com
+```
 
-OpenCode includes two built-in agents you can switch between with the `Tab` key.
+`opencode auth login https://milkmaninc.com` reads `https://milkmaninc.com/.well-known/opencode`.
 
-- **build** - Default, full-access agent for development work
-- **plan** - Read-only agent for analysis and code exploration
-  - Denies file edits by default
-  - Asks permission before running bash commands
-  - Ideal for exploring unfamiliar codebases or planning changes
+## Use
 
-Also included is a **general** subagent for complex searches and multistep tasks.
-This is used internally and can be invoked using `@general` in messages.
+```bash
+milkman
+milkman run "Explain how this repository is structured"
+```
 
-Learn more about [agents](https://opencode.ai/docs/agents).
+`milkman` and `opencode` are the same program. Help text uses whichever name you invoked.
 
-### Documentation
+## Build and release
 
-For more info on how to configure OpenCode, [**head over to our docs**](https://opencode.ai/docs).
+From a checkout, with [Bun](https://bun.sh) 1.4.4:
 
-### Contributing
+```bash
+bun install
+cd packages/cli
+# one platform, no desktop web bundle
+OPENCODE_TARGET=linux-x64 bun run build -- --skip-web-ui
+```
 
-If you're interested in contributing to OpenCode, please read our [contributing docs](./CONTRIBUTING.md) before submitting a pull request.
+`OPENCODE_TARGET` is one of `linux-x64`, `linux-arm64`, `linux-x64-musl`, `linux-arm64-musl`, `darwin-arm64`, `darwin-x64`, `windows-x64`, or `windows-arm64`. The binary is written under `packages/cli/dist/`.
 
-### Building on OpenCode
+Pushing a `v*` tag runs [`.github/workflows/milkman-release.yml`](./.github/workflows/milkman-release.yml). That workflow builds those targets and attaches `milkman-<target>.tar.gz` (Windows: `.zip`) to the GitHub release. Each archive contains `milkman` and `opencode` (or `.exe` on Windows), which are the same compiled CLI and TUI.
 
-If you are working on a project that's related to OpenCode and is using "opencode" as part of its name, for example "opencode-dashboard" or "opencode-mobile", please add a note to your README to clarify that it is not built by the OpenCode team and is not affiliated with us in any way.
+## Upstream
 
----
-
-**Join our community** [Discord](https://discord.gg/opencode) | [X.com](https://x.com/opencode)
+Internal package names stay `@opencode/*` so fixes from `anomalyco/opencode` can be merged onto `dev`. Product copy, the MilkMan provider, the installers, and the release workflow are the fork-specific pieces.

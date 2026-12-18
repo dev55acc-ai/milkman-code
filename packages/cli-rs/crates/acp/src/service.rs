@@ -62,12 +62,12 @@ impl Service {
             == Some(&Value::Bool(true));
         let auth = json_object! {
             "description": "Run `opencode auth login` in the terminal",
-            "name": "Login with opencode",
+            "name": "Login with MilkMan Code",
             "id": AUTH_METHOD_ID,
             "type"?: terminal.then_some("terminal"),
             "args"?: terminal.then_some(["--login"]),
             "_meta"?: terminal_auth.then(|| json!({
-                "terminal-auth": { "command": "opencode", "args": ["auth", "login"], "label": "OpenCode Login" },
+                "terminal-auth": { "command": "opencode", "args": ["auth", "login"], "label": "MilkMan Code login" },
             })),
         };
         json!({
@@ -88,7 +88,7 @@ impl Service {
             },
             "authMethods": [auth],
             "_meta": { "steering": { "supported": true } },
-            "agentInfo": { "name": "OpenCode", "version": self.version },
+            "agentInfo": { "name": "MilkMan Code", "version": self.version },
         })
     }
 

@@ -1,3 +1,4 @@
+import { productName } from "@opencode/util/brand"
 import { createEffect, createMemo, createResource, createSignal, Match, onCleanup, Show, Switch } from "solid-js"
 import { Keymap } from "../context/keymap"
 import { useTheme } from "../context/theme"
@@ -85,7 +86,7 @@ export function DialogUpdate(props: {
         <DialogHeader
           title={
             state().type === "installing"
-              ? "Updating OpenCode"
+              ? `Updating ${productName}`
               : state().type === "available" || state().type === "failed"
                 ? "Update available"
                 : "Update"
