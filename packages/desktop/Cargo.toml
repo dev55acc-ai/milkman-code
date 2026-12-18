@@ -118,6 +118,7 @@ rune = { git = "https://github.com/anomalyco/rune", rev = "996bba7b295243cf71101
 rune-codecs = { git = "https://github.com/anomalyco/rune", rev = "996bba7b295243cf71101e6d7232535d860cc73f", default-features = false }
 rune-core = { git = "https://github.com/anomalyco/rune", rev = "996bba7b295243cf71101e6d7232535d860cc73f", default-features = false }
 rune-deflate = { git = "https://github.com/anomalyco/rune", rev = "996bba7b295243cf71101e6d7232535d860cc73f", default-features = false }
+rune-jpeg = { git = "https://github.com/anomalyco/rune", rev = "996bba7b295243cf71101e6d7232535d860cc73f", default-features = false }
 rune-json = { git = "https://github.com/anomalyco/rune", rev = "996bba7b295243cf71101e6d7232535d860cc73f" }
 rune-markdown = { git = "https://github.com/anomalyco/rune", rev = "996bba7b295243cf71101e6d7232535d860cc73f" }
 rune-text = { git = "https://github.com/anomalyco/rune", rev = "996bba7b295243cf71101e6d7232535d860cc73f", default-features = false, features = ["text-full"] }
