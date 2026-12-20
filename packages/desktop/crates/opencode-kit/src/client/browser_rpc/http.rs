@@ -31,6 +31,8 @@ mod inputs;
 #[cfg(not(target_arch = "wasm32"))]
 use abort::AgentKey;
 pub use abort::AbortHandle;
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) use abort::AbortWaitLease;
 pub use errors::{classify_attach_error, classify_error};
 
 use errors::classify_ticket_error;
@@ -426,7 +428,7 @@ impl Server {
                 .max_redirects(0)
                 .max_idle_connections(max_idle)
                 .max_idle_connections_per_host(max_idle)
-                .max_idle_age(http::IDLE_REUSE)
+                .max_idle_age(http::WRITE_IDLE_REUSE)
                 .timeout_connect(Some(CONNECT_TIMEOUT));
             if !is_loopback {
                 config_builder = config_builder.timeout_resolve(Some(CONNECT_TIMEOUT));

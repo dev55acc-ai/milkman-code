@@ -11,7 +11,7 @@
 //! it go.
 
 pub mod machine;
-pub mod take_back;
+pub mod limit_recall;
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -82,8 +82,6 @@ pub struct RewindState {
     pub menu: Option<(String, String)>,
     /// Each `(server, session)`'s rewinds, undos and redos (`machine.rs`).
     pub(crate) sessions: HashMap<(String, String), SessionRevert>,
-    /// Each session's prompt on its way back after a Stop (`take_back.rs`).
-    pub(crate) taking: Vec<take_back::TakeBack>,
     /// Failed step keys (`{server}\0{session_id}:{assistant_id}:{created_ms}`) whose prompt was
     /// already recalled on a limit/Go refusal.
     pub(crate) recalled: HashSet<String>,
@@ -101,14 +99,6 @@ impl RewindState {
     /// A rewind, undo or redo of `session` on `server` is on its way: another waits for it.
     pub fn busy_on(&self, server: &str, session: &str) -> bool {
         self.get_session(server, session).is_some_and(SessionRevert::running)
-    }
-    /// True while a stop-induced prompt take-back is active for `session` on any server.
-    pub fn taking_back(&self, session: &str) -> bool {
-        self.taking.iter().any(|tb| tb.owner.session == session)
-    }
-    /// True while a stop-induced prompt take-back is active for `session` on `server`.
-    pub fn taking_back_on(&self, server: &str, session: &str) -> bool {
-        self.taking.iter().any(|tb| tb.owner.server == server && tb.owner.session == session)
     }
     pub fn menu_is(&self, session: &str, message_id: &str) -> bool {
         self.menu.as_ref().is_some_and(|(s, m)| s == session && m == message_id)
@@ -140,9 +130,6 @@ pub trait RewindHost: opencode_kernel::AppEnv + opencode_kernel::AppFeedback {
     }
     /// Whether `session`'s composer or parked draft slot belongs to `rewind_server()`.
     fn owns_draft(&self, _session: &str) -> bool { true }
-    /// Content fingerprint of an empty, restorable composer, including transient payloads.
-    fn clear_draft_revision(&self, session: &str) -> Option<u64>;
-    fn remember_prompt(&mut self, session: &str, draft: SavedDraft);
     fn capture_draft(&self, session: &str) -> SavedDraft;
     fn apply_draft(&mut self, session: &str, draft: SavedDraft);
     fn exit_shell(&mut self) {}
@@ -151,6 +138,7 @@ pub trait RewindHost: opencode_kernel::AppEnv + opencode_kernel::AppFeedback {
     fn stop_running_family(&mut self, _session: &str) -> Vec<String> { Vec::new() }
     fn restore_running(&mut self, _sessions: Vec<String>) {}
     fn is_simulated(&self) -> bool { false }
+    fn assistive(&self) -> bool { false }
     fn clear_playback(&mut self, _session: &str) {}
     fn send_write(&mut self, _write: Write) -> bool { false }
     fn status_text(&self) -> &str { "" }
@@ -550,9 +538,13 @@ pub fn user_actions<H: RewindHost + 'static>(host: &H, p: &Pal, session: &str, i
     if session.is_empty() || !can_rewind_session(host, session) { return None; }
     let busy = host.rewind().busy_on(host.rewind_server(), session);
     let latest = is_latest_user(host, session, id);
+    let turn = host.assistive()
+        .then(|| host.transcript(session).and_then(|t| t.hot_index_of(id).map(|i| session_view::timeline::turn_of(t, i).0)))
+        .flatten();
     let button = |key: &str, label: &'static str, glyph: &'static rune::Icon, item: &'static str| {
         let (sid, mid) = (session.to_owned(), id.to_owned());
-        let b = session_view::timeline::user_action_button(p, format!("{key}-{id}"), label)
+        let b = session_view::timeline::user_action_button(p, format!("{key}-{id}"), label);
+        let b = match turn { Some(n) => b.label(format!("{label} ({n})")), None => b }
             .child(icon(glyph, 14.0).color(p.icon_muted));
         if busy {
             b.inert().opacity(0.5)
@@ -573,7 +565,7 @@ pub fn user_actions<H: RewindHost + 'static>(host: &H, p: &Pal, session: &str, i
 pub fn user_actions_version(host: &dyn RewindHost, session: &str, id: &str) -> u64 {
     if session.is_empty() || !can_rewind_session(host, session) { return 0; }
     let latest = is_latest_user(host, session, id);
-    1 | (u64::from(latest) << 1) | (u64::from(host.rewind().busy_on(host.rewind_server(), session)) << 2)
+    1 | (u64::from(latest) << 1) | (u64::from(host.rewind().busy_on(host.rewind_server(), session)) << 2) | (u64::from(host.assistive()) << 3)
 }
 
 const MAX_LATEST_USER: usize = 16;

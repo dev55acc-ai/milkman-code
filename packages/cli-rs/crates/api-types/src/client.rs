@@ -71,6 +71,12 @@ pub fn plugin_gui(input: &PluginGuiInput) -> Call<PluginGuiOutput> {
         call.query("location", value);
     }
     call.query("id", &input.id);
+    if let Some(value) = &input.include {
+        call.query("include", value);
+    }
+    if let Some(value) = &input.revision {
+        call.query("revision", value);
+    }
     call
 }
 
@@ -819,6 +825,9 @@ pub fn experimental_generate_transcription(
     call.object();
     call.field("model", &input.model);
     call.field("audio", &input.audio);
+    if let Some(value) = &input.images {
+        call.field("images", value);
+    }
     if let Some(value) = &input.language {
         call.field("language", value);
     }
@@ -2613,7 +2622,13 @@ pub fn probe(name: &str, input: &serde_json::Value) -> Option<Result<Call<serde_
         })()),
         "plugin.list" => Some((|| Ok(plugin_list(&PluginListInput { location: field(input, "location")? }).cast()))()),
         "plugin.gui" => Some((|| {
-            Ok(plugin_gui(&PluginGuiInput { location: field(input, "location")?, id: field(input, "id")? }).cast())
+            Ok(plugin_gui(&PluginGuiInput {
+                location: field(input, "location")?,
+                id: field(input, "id")?,
+                include: field(input, "include")?,
+                revision: field(input, "revision")?,
+            })
+            .cast())
         })()),
         "plugin.check" => Some((|| {
             Ok(plugin_check(&PluginCheckInput { location: field(input, "location")?, target: field(input, "target")? })
@@ -3019,6 +3034,7 @@ pub fn probe(name: &str, input: &serde_json::Value) -> Option<Result<Call<serde_
             Ok(experimental_generate_transcription(&ExperimentalGenerateTranscriptionInput {
                 model: field(input, "model")?,
                 audio: field(input, "audio")?,
+                images: field(input, "images")?,
                 language: field(input, "language")?,
                 prompt: field(input, "prompt")?,
                 timestamps: field(input, "timestamps")?,
