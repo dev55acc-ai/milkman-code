@@ -1,5 +1,6 @@
 import { RequestError } from "@agentclientprotocol/sdk"
 import { Schema } from "effect"
+import { productName } from "../brand"
 
 export class SessionNotFoundError extends Schema.TaggedError<SessionNotFoundError>()("ACPSessionNotFoundError", {
   sessionId: Schema.String,
@@ -130,7 +131,7 @@ export function toRequestError(error: Error): RequestError {
       return RequestError.internalError(data, error.safeMessage)
     }
     case "ACPServerUnavailableError":
-      return RequestError.internalError({ errorName: "ServerUnavailable" }, "MilkMan Code server is unavailable")
+      return RequestError.internalError({ errorName: "ServerUnavailable" }, `${productName} server is unavailable`)
   }
   const exhaustive: never = error
   return exhaustive

@@ -15,6 +15,7 @@ import { Env } from "../../env"
 import { Service } from "@opencode/client/effect/service"
 import { OpenCode } from "@opencode/client/promise"
 import { findSession } from "../../session-target"
+import { productName } from "../../brand"
 import { errorMessage } from "../../util/error"
 
 export default Runtime.handler(Commands, (input) =>
@@ -61,7 +62,7 @@ export default Runtime.handler(Commands, (input) =>
       },
     }).pipe(
       Effect.tapError(() =>
-        Effect.promise(() => preflight.fail("MilkMan Code update could not start the new background service")),
+        Effect.promise(() => preflight.fail(`${productName} update could not start the new background service`)),
       ),
     )
     const session = Option.getOrUndefined(input.session)
