@@ -34,6 +34,7 @@ export function Home() {
   const data = useData()
   const location = useLocation()
   const dimensions = useTerminalDimensions()
+  const theme = useTheme()
   const currentLocation = () => route.location ?? data.location.default()
   const forms = createMemo(() => data.session.form.list("global", currentLocation()) ?? [])
   const showComputer = () => dimensions().width >= PHOSPHOR_WIDTH + 56 && dimensions().height >= PHOSPHOR_HEIGHT + 6
@@ -89,7 +90,7 @@ export function Home() {
           <SessionPreview />
           <UpdateNotification />
           <box width="100%" zIndex={1000} flexShrink={0} position="relative">
-            <Prompt ref={bind} placeholders={placeholder} disabled={forms().length > 0} />
+            <Prompt ref={bind} placeholders={placeholder} disabled={forms().length > 0} hideFooter />
           </box>
         </box>
         <Show when={showComputer()}>
@@ -97,6 +98,10 @@ export function Home() {
             <PhosphorComputer />
           </box>
         </Show>
+      </box>
+      <box width="100%" flexShrink={0} paddingLeft={2} paddingRight={2} flexDirection="row" justifyContent="space-between">
+        <text fg={theme.text.muted}>~/projects/storefront:main</text>
+        <text fg={theme.text.muted}>$24.10 left   tab agents   ctrl+p commands</text>
       </box>
       <box width="100%" flexShrink={0}>
         <Slot path="home.footer" />

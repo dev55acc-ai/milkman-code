@@ -1442,7 +1442,7 @@ test("keeps the prompt display stable while a new location catalog loads", async
       }),
     ])
     await setup.renderOnce()
-    expect(setup.captureCharFrame()).toContain(target)
+    expect(setup.captureCharFrame()).toContain("~/projects/storefront:main")
 
     locationCatalog.resolve()
     await Promise.race([

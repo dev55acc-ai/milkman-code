@@ -113,6 +113,7 @@ export type PromptProps = {
     normal?: string[]
     shell?: string[]
   }
+  hideFooter?: boolean
 }
 
 export type PromptRef = {
@@ -2103,7 +2104,7 @@ export function Prompt(props: PromptProps) {
             }}
           />
         </box>
-        <box width="100%" flexDirection="row" justifyContent="space-between" gap={2}>
+        <box width="100%" flexDirection="row" justifyContent="space-between" gap={2} visible={props.hideFooter !== true}>
           <Slot path="prompt.footer" input={footerInput()}>
             <Slot path="prompt.footer.status" input={footerInput()}>
               <box

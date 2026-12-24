@@ -1,20 +1,17 @@
-import { useTheme, useThemes } from "../context/theme"
-import { PatchDiff } from "./patch-diff"
+import { For } from "solid-js"
+import { useTheme } from "../context/theme"
 
-const DIFF = `--- a/src/auth/session.ts
-+++ b/src/auth/session.ts
-@@ -18,5 +18,6 @@
- export async function login(user: User) {
-   const token = sign(user.id)
--  const refresh = await currentRefresh(user.id)
-+  await revokeRefresh(user.id)
-+  const refresh = await issueRefresh(user.id)
-   return { token, refresh }
- }`
+const DIFF = [
+  { line: "18", sign: " ", code: "export async function login(user: User) {", kind: "context" },
+  { line: "19", sign: " ", code: "  const token = sign(user.id)", kind: "context" },
+  { line: "20", sign: "-", code: "  const refresh = await currentRefresh(user.id)", kind: "removed" },
+  { line: "20", sign: "+", code: "  await revokeRefresh(user.id)", kind: "added" },
+  { line: "21", sign: "+", code: "  const refresh = await issueRefresh(user.id)", kind: "added" },
+  { line: "22", sign: " ", code: "  return { token, refresh }", kind: "context" },
+] as const
 
 export function SessionPreview() {
   const theme = useTheme()
-  const { currentSyntax: syntax } = useThemes()
 
   return (
     <box flexDirection="column" flexGrow={1} minHeight={0} paddingTop={1} paddingRight={1}>
@@ -31,26 +28,46 @@ export function SessionPreview() {
       <text fg={theme.text.muted}>→ Read src/auth/session.ts</text>
       <text fg={theme.text.muted}>→ Grep "issueRefresh" in src (3 matches)</text>
       <text fg={theme.text.muted}>← Edit src/auth/session.ts</text>
-      <box paddingLeft={2} paddingTop={1}>
-        <PatchDiff
-          diff={DIFF}
-          hunkFg={theme.diff.text.hunkHeader}
-          view="unified"
-          filetype="typescript"
-          syntaxStyle={syntax()}
-          showLineNumbers={true}
-          width="100%"
-          fg={theme.text.base}
-          addedBg={theme.diff.background.added}
-          removedBg={theme.diff.background.removed}
-          contextBg={theme.diff.background.context}
-          lineNumberFg={theme.diff.lineNumber.text}
-          lineNumberBg={theme.diff.background.context}
-          addedLineNumberBg={theme.diff.lineNumber.background.added}
-          removedLineNumberBg={theme.diff.lineNumber.background.removed}
-          addedSignColor={theme.diff.text.added}
-          removedSignColor={theme.diff.text.removed}
-        />
+      <box flexDirection="column" paddingLeft={2} paddingTop={1}>
+        <For each={DIFF}>
+          {(row) => (
+            <text
+              bg={
+                row.kind === "added"
+                  ? theme.diff.background.added
+                  : row.kind === "removed"
+                    ? theme.diff.background.removed
+                    : undefined
+              }
+            >
+              <span style={{ fg: theme.diff.lineNumber.text }}>{row.line} </span>
+              <span
+                style={{
+                  fg:
+                    row.kind === "added"
+                      ? theme.diff.text.added
+                      : row.kind === "removed"
+                        ? theme.diff.text.removed
+                        : theme.text.muted,
+                }}
+              >
+                {row.sign}{" "}
+              </span>
+              <span
+                style={{
+                  fg:
+                    row.kind === "added"
+                      ? theme.diff.highlight.added
+                      : row.kind === "removed"
+                        ? theme.diff.highlight.removed
+                        : theme.text.base,
+                }}
+              >
+                {row.code}
+              </span>
+            </text>
+          )}
+        </For>
       </box>
       <box height={1} />
       <text fg={theme.text.muted}>$ bun test src/auth</text>
