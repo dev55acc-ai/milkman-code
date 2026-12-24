@@ -367,14 +367,14 @@ export function SessionFrame(props: { sessionID: string; verticalTabsWidth: numb
               : rightPane() === "sidebar"
                 ? SESSION_SIDEBAR_WIDTH
                 : phosphorVisible()
-                  ? PHOSPHOR_WIDTH + 2
+                  ? PHOSPHOR_WIDTH + 4
                   : paneResize.size()
           }
           minWidth={0}
           minHeight={0}
         >
           <Show when={phosphorVisible()}>
-            <box paddingTop={0} paddingLeft={1} height="100%">
+            <box paddingTop={0} paddingLeft={1} paddingRight={3} height="100%">
               <PhosphorComputer />
             </box>
           </Show>

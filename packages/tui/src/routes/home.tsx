@@ -94,7 +94,7 @@ export function Home() {
           </box>
         </box>
         <Show when={showComputer()}>
-          <box flexShrink={0} paddingTop={0} paddingLeft={1}>
+          <box flexShrink={0} paddingTop={0} paddingLeft={1} paddingRight={3}>
             <PhosphorComputer />
           </box>
         </Show>
