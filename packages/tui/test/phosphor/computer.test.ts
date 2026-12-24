@@ -5,8 +5,9 @@ test("draws a stable CRT computer from live terminal characters", () => {
   const still = phosphorLines(0, false)
   expect(still).toHaveLength(PHOSPHOR_HEIGHT)
   expect(still.every((line) => line.length === PHOSPHOR_WIDTH)).toBe(true)
-  expect(still.join("")).toMatch(/[0-9A-F]/)
+  expect(still.join("")).toMatch(/[░▒▓█▀▄]/)
   expect(still.some((line) => line.trim().length > 20)).toBe(true)
+  expect(still.filter((line) => line.trim().length > 30).length).toBeGreaterThan(16)
 })
 
 test("shimmers and scrambles glyphs across ticks", () => {

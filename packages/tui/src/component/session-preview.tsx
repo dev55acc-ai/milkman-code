@@ -2,12 +2,85 @@ import { For } from "solid-js"
 import { useTheme } from "../context/theme"
 
 const DIFF = [
-  { line: "18", sign: " ", code: "export async function login(user: User) {", kind: "context" },
-  { line: "19", sign: " ", code: "  const token = sign(user.id)", kind: "context" },
-  { line: "20", sign: "-", code: "  const refresh = await currentRefresh(user.id)", kind: "removed" },
-  { line: "20", sign: "+", code: "  await revokeRefresh(user.id)", kind: "added" },
-  { line: "21", sign: "+", code: "  const refresh = await issueRefresh(user.id)", kind: "added" },
-  { line: "22", sign: " ", code: "  return { token, refresh }", kind: "context" },
+  {
+    line: "18",
+    sign: " ",
+    kind: "context",
+    parts: [
+      ["keyword", "export"],
+      ["plain", " "],
+      ["keyword", "async"],
+      ["plain", " "],
+      ["keyword", "function"],
+      ["plain", " "],
+      ["function", "login"],
+      ["plain", "(user: "],
+      ["type", "User"],
+      ["plain", ") {"],
+    ],
+  },
+  {
+    line: "19",
+    sign: " ",
+    kind: "context",
+    parts: [
+      ["plain", "  "],
+      ["keyword", "const"],
+      ["plain", " token = "],
+      ["function", "sign"],
+      ["plain", "(user.id)"],
+    ],
+  },
+  {
+    line: "20",
+    sign: "-",
+    kind: "removed",
+    parts: [
+      ["plain", "  "],
+      ["keyword", "const"],
+      ["plain", " refresh = "],
+      ["keyword", "await"],
+      ["plain", " "],
+      ["function", "currentRefresh"],
+      ["plain", "(user.id)"],
+    ],
+  },
+  {
+    line: "20",
+    sign: "+",
+    kind: "added",
+    parts: [
+      ["plain", "  "],
+      ["keyword", "await"],
+      ["plain", " "],
+      ["function", "revokeRefresh"],
+      ["plain", "(user.id)"],
+    ],
+  },
+  {
+    line: "21",
+    sign: "+",
+    kind: "added",
+    parts: [
+      ["plain", "  "],
+      ["keyword", "const"],
+      ["plain", " refresh = "],
+      ["keyword", "await"],
+      ["plain", " "],
+      ["function", "issueRefresh"],
+      ["plain", "(user.id)"],
+    ],
+  },
+  {
+    line: "22",
+    sign: " ",
+    kind: "context",
+    parts: [
+      ["plain", "  "],
+      ["keyword", "return"],
+      ["plain", " { token, refresh }"],
+    ],
+  },
 ] as const
 
 export function SessionPreview() {
@@ -53,18 +126,11 @@ export function SessionPreview() {
               >
                 {row.sign}{" "}
               </span>
-              <span
-                style={{
-                  fg:
-                    row.kind === "added"
-                      ? theme.diff.highlight.added
-                      : row.kind === "removed"
-                        ? theme.diff.highlight.removed
-                        : theme.text.base,
-                }}
-              >
-                {row.code}
-              </span>
+              <For each={row.parts}>
+                {(part) => (
+                  <span style={{ fg: syntaxColor(theme, row.kind, part[0]) }}>{part[1]}</span>
+                )}
+              </For>
             </text>
           )}
         </For>
@@ -81,4 +147,17 @@ export function SessionPreview() {
       <box flexGrow={1} />
     </box>
   )
+}
+
+function syntaxColor(
+  theme: ReturnType<typeof useTheme>,
+  kind: "context" | "added" | "removed",
+  role: "keyword" | "function" | "type" | "plain",
+) {
+  if (kind === "removed") return theme.diff.highlight.removed
+  if (kind === "added") return theme.diff.highlight.added
+  if (role === "keyword") return theme.syntax.keyword
+  if (role === "function") return theme.syntax.function
+  if (role === "type") return theme.syntax.type
+  return theme.syntax.variable
 }
