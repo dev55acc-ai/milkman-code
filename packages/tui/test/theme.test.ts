@@ -2,7 +2,15 @@ import { expect, test } from "bun:test"
 import { mkdir, writeFile } from "node:fs/promises"
 import path from "node:path"
 import type { TerminalColors } from "@opentui/core"
-import { allThemes, hasTheme, getOpenCodeClassicTheme, getOpenCodeTheme, parseTheme, resolveTheme } from "../src/theme"
+import {
+  allThemes,
+  hasTheme,
+  getMilkmanTheme,
+  getOpenCodeClassicTheme,
+  getOpenCodeTheme,
+  parseTheme,
+  resolveTheme,
+} from "../src/theme"
 import { discoverThemes } from "../src/theme/discovery"
 import { configDirectories } from "../src/util/config-directories"
 import { terminalMode } from "../src/theme/system"
@@ -20,6 +28,11 @@ test("rejects unrecognized theme structures", () => {
 test("registers opencode as a native V2 theme", () => {
   expect(allThemes().opencode).toBe(getOpenCodeTheme())
   expect(parseTheme(getOpenCodeClassicTheme()).base).toBeDefined()
+})
+
+test("registers milkman as the phosphor default theme", () => {
+  expect(allThemes().milkman).toBe(getMilkmanTheme())
+  expect(parseTheme(getMilkmanTheme()).base).toBeDefined()
 })
 
 test("keeps the experimental opencode2 theme out of the global theme list", () => {

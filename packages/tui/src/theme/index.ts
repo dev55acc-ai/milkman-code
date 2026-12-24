@@ -9,6 +9,10 @@ import { resolveThemeColors } from "./resolve"
 import { DEFAULT_THEMES, type Theme, type ThemeV1Json } from "./v1"
 import opencodeClassic from "./assets/v2/opencode-classic.json" with { type: "json" }
 import opencode from "./assets/v2/opencode.json" with { type: "json" }
+import milkman from "./assets/v2/milkman.json" with { type: "json" }
+
+/** Product default theme for MilkMan Code: pure black, one green phosphor accent. */
+export const defaultThemeName = "milkman"
 
 export { DEFAULT_THEMES, type Theme, type ThemeV1Json } from "./v1"
 
@@ -24,6 +28,7 @@ type BothModes = ThemeDocument & {
 }
 let opencodeTheme: BothModes | undefined
 let opencodeClassicTheme: BothModes | undefined
+let milkmanTheme: BothModes | undefined
 
 /** The default "opencode" theme. */
 export function getOpenCodeTheme() {
@@ -37,17 +42,24 @@ export function getOpenCodeClassicTheme() {
   return opencodeClassicTheme
 }
 
+/** MilkMan Code phosphor theme. */
+export function getMilkmanTheme() {
+  milkmanTheme ??= parseThemeDocument(milkman, "milkman") as BothModes
+  return milkmanTheme
+}
+
 function listThemes(): Record<string, ThemeDocumentSource> {
   // Priority: defaults < custom files < generated system.
   const themes: Record<string, ThemeDocumentSource> = {
     ...DEFAULT_THEMES,
     opencode: getOpenCodeTheme(),
     "opencode-classic": getOpenCodeClassicTheme(),
+    milkman: getMilkmanTheme(),
     ...customThemes,
   }
   return {
     ...themes,
-    system: systemTheme ?? themes.system ?? themes.opencode,
+    system: systemTheme ?? themes.system ?? themes.milkman ?? themes.opencode,
   }
 }
 

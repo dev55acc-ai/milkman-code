@@ -2,6 +2,8 @@ import { productHost, productName } from "@opencode/util/brand"
 import { Prompt, type PromptRef } from "../component/prompt"
 import { createEffect, createMemo, createSignal, onMount, Show, untrack } from "solid-js"
 import { Logo } from "../component/logo"
+import { PhosphorComputer } from "../component/phosphor-computer"
+import { PHOSPHOR_WIDTH } from "../phosphor/computer"
 import { useArgs } from "../context/args"
 import { useRouteData } from "../context/route"
 import { usePromptRef } from "../context/prompt"
@@ -87,34 +89,43 @@ export function Home() {
     <>
       <box
         flexGrow={1}
-        alignItems="center"
+        flexDirection="row"
         paddingLeft={dimensions().width < 44 ? 1 : 2}
         paddingRight={dimensions().width < 44 ? 1 : 2}
       >
-        <box flexGrow={1} minHeight={0} />
-        <box height={3} minHeight={0} flexShrink={1} />
-        <box
-          flexShrink={0}
-          onSizeChange={function () {
-            setLogoWidth(this.width)
-          }}
-        >
-          <Logo />
+        <box flexGrow={1} minWidth={0} alignItems="center">
+          <box flexGrow={1} minHeight={0} />
+          <box height={3} minHeight={0} flexShrink={1} />
+          <Show when={dimensions().width < PHOSPHOR_WIDTH + 56 || dimensions().height < 30}>
+            <box
+              flexShrink={0}
+              onSizeChange={function () {
+                setLogoWidth(this.width)
+              }}
+            >
+              <Logo />
+            </box>
+          </Show>
+          <box flexShrink={0} alignItems="center" marginTop={1}>
+            <text fg={theme.text.base} selectable={false}>
+              {productName}
+            </text>
+            <text fg={theme.text.muted} selectable={false}>
+              {productHost}
+            </text>
+          </box>
+          <box height={1} flexShrink={0} />
+          <UpdateNotification width={logoWidth()} />
+          <box width="100%" maxWidth={75} zIndex={1000} paddingTop={1} flexShrink={0} position="relative">
+            <Prompt ref={bind} placeholders={placeholder} disabled={forms().length > 0} />
+          </box>
+          <box flexGrow={1} minHeight={0} />
         </box>
-        <box flexShrink={0} alignItems="center" marginTop={1}>
-          <text fg={theme.text.base} selectable={false}>
-            {productName}
-          </text>
-          <text fg={theme.text.muted} selectable={false}>
-            {productHost}
-          </text>
-        </box>
-        <box height={1} flexShrink={0} />
-        <UpdateNotification width={logoWidth()} />
-        <box width="100%" maxWidth={75} zIndex={1000} paddingTop={1} flexShrink={0} position="relative">
-          <Prompt ref={bind} placeholders={placeholder} disabled={forms().length > 0} />
-        </box>
-        <box flexGrow={1} minHeight={0} />
+        <Show when={dimensions().width >= PHOSPHOR_WIDTH + 56 && dimensions().height >= 30}>
+          <box flexShrink={0} paddingTop={1} paddingLeft={1}>
+            <PhosphorComputer />
+          </box>
+        </Show>
       </box>
       <box width="100%" flexShrink={0}>
         <Slot path="home.footer" />

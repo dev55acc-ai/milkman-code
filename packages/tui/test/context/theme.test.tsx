@@ -5,7 +5,7 @@ import { expect, test } from "bun:test"
 import { resolveThemeDocument } from "@opencode/theme/tui"
 import { ConfigProvider, useConfig, type Info } from "../../src/config"
 import { ThemeProvider, useTheme, useThemes } from "../../src/context/theme"
-import { getOpenCodeTheme, getOpenCodeClassicTheme } from "../../src/theme"
+import { getMilkmanTheme, getOpenCodeTheme, getOpenCodeClassicTheme } from "../../src/theme"
 import { emptyThemeSource, tmpdir } from "../fixture/fixture"
 import { TestTuiContexts } from "../fixture/tui-environment"
 import { createTuiResolvedConfig } from "../fixture/tui-runtime"
@@ -111,7 +111,7 @@ test("names the new theme opencode and the previous one opencode-classic", async
   }
 })
 
-test("removing theme or theme.name from config reverts to opencode", async () => {
+test("removing theme or theme.name from config reverts to milkman", async () => {
   await using temporary = await tmpdir()
   let settings: Info = { theme: { name: "gruvbox", mode: "light" } }
   let config!: ReturnType<typeof useConfig>
@@ -154,29 +154,31 @@ test("removing theme or theme.name from config reverts to opencode", async () =>
     expect(themes.mode()).toBe("light")
     expect(theme.background.base.equals(opencodeLight)).toBeFalse()
 
-    // Removing theme.name reverts to opencode while preserving pinned mode.
+    const milkmanLight = resolveThemeDocument(getMilkmanTheme(), "light").background.base
+
+    // Removing theme.name reverts to milkman while preserving pinned mode.
     await config.update((draft) => {
       delete draft.theme?.name
     })
     await app.renderOnce()
-    expect(themes.selected).toBe("opencode")
+    expect(themes.selected).toBe("milkman")
     expect(themes.mode()).toBe("light")
-    expect(theme.background.base.equals(opencodeLight)).toBeTrue()
+    expect(theme.background.base.equals(milkmanLight)).toBeTrue()
 
-    // Re-applying a theme and removing the entire theme block also reverts to opencode.
+    // Re-applying a theme and removing the entire theme block also reverts to milkman.
     await config.update((draft) => {
       draft.theme = { name: "gruvbox", mode: "light" }
     })
     await app.renderOnce()
     expect(themes.selected).toBe("gruvbox")
-    expect(theme.background.base.equals(opencodeLight)).toBeFalse()
+    expect(theme.background.base.equals(milkmanLight)).toBeFalse()
 
     await config.update((draft) => {
       delete draft.theme
     })
     await app.renderOnce()
-    expect(themes.selected).toBe("opencode")
-    expect(theme.background.base.equals(opencodeLight)).toBeTrue()
+    expect(themes.selected).toBe("milkman")
+    expect(theme.background.base.equals(milkmanLight)).toBeTrue()
   } finally {
     app.renderer.destroy()
   }

@@ -38,6 +38,8 @@ MILKMAN_API_KEY=... bash install.sh
 
 The built-in `milkman` provider talks to `https://milkmaninc.com/api/v1` (OpenAI-compatible). It reads `MILKMAN_API_KEY` and optional `MILKMAN_BASE_URL`. The smart-router models are `milkman/auto` (default), `milkman/code-max`, `milkman/fast`, and `milkman/free`. Once a key is present, MilkMan Code also loads models from `GET /v1/models` and keeps the router models listed beside that catalog.
 
+In the TUI, run `/connect` and choose **MilkMan AI**. That is the same connect-a-provider list OpenCode uses for other model hosts.
+
 ```bash
 milkman auth login
 # or, via the well-known OpenCode discovery document
@@ -45,6 +47,50 @@ opencode auth login https://milkmaninc.com
 ```
 
 `opencode auth login https://milkmaninc.com` reads `https://milkmaninc.com/.well-known/opencode`.
+
+### Connect the MilkMan AI router from another tool
+
+Any OpenAI-compatible client can use the same router. Point it at this base URL and send the MilkMan API key as a Bearer token:
+
+```text
+Base URL: https://milkmaninc.com/api/v1
+API key:  $MILKMAN_API_KEY   # live keys look like mm_live_…
+Models:   auto, code-max, fast, free
+```
+
+```bash
+curl https://milkmaninc.com/api/v1/models \
+  -H "Authorization: Bearer $MILKMAN_API_KEY"
+
+curl https://milkmaninc.com/api/v1/chat/completions \
+  -H "Authorization: Bearer $MILKMAN_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"model":"auto","messages":[{"role":"user","content":"Hello"}]}'
+```
+
+OpenCode (including this MilkMan Code fork) can also load the router from config:
+
+```json
+{
+  "providers": {
+    "milkman": {
+      "name": "MilkMan AI",
+      "package": "@opencode/ai/providers/openai-compatible",
+      "env": ["MILKMAN_API_KEY"],
+      "settings": {
+        "baseURL": "https://milkmaninc.com/api/v1"
+      },
+      "discovery": { "format": "openai" },
+      "models": {
+        "auto": { "name": "MilkMan Auto" },
+        "code-max": { "name": "MilkMan Code Max" },
+        "fast": { "name": "MilkMan Fast" },
+        "free": { "name": "MilkMan Free" }
+      }
+    }
+  }
+}
+```
 
 ## Use
 

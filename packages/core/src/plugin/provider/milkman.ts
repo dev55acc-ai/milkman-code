@@ -50,7 +50,7 @@ export function make(origin?: string) {
 
       yield* ctx.integration.transform((editor) => {
         editor.update(integrationID, (integration) => {
-          integration.name = "MilkMan"
+          integration.name = "MilkMan AI"
         })
         editor.method.update({
           integrationID,
@@ -64,7 +64,7 @@ export function make(origin?: string) {
           info: {
             id: providerID,
             integrationID,
-            name: "MilkMan",
+            name: "MilkMan AI",
             activation: "auto",
             package: modelPackage,
             settings: { baseURL: resolveBaseURL(origin), provider: "milkman" },

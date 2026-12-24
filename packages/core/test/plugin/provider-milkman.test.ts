@@ -33,7 +33,7 @@ describe("MilkmanPlugin", () => {
       const integrations = yield* Integration.Service
       expect(yield* providers.get(providerID)).toMatchObject({
         id: providerID,
-        name: "MilkMan",
+        name: "MilkMan AI",
         activation: "auto",
         package: "@opencode/ai/providers/openai-compatible",
         integrationID,
@@ -42,7 +42,7 @@ describe("MilkmanPlugin", () => {
       expect((yield* providers.available()).map((provider) => provider.id)).not.toContain(providerID)
       expect(yield* integrations.get(integrationID)).toMatchObject({
         id: integrationID,
-        name: "MilkMan",
+        name: "MilkMan AI",
         methods: [{ type: "key", label: "MilkMan API key" }, { type: "env", names: ["MILKMAN_API_KEY"] }],
       })
     }),
