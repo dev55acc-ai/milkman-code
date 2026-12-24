@@ -34,12 +34,12 @@ describe("MilkmanPlugin", () => {
       expect(yield* providers.get(providerID)).toMatchObject({
         id: providerID,
         name: "MilkMan AI",
-        activation: "auto",
+        activation: "enabled",
         package: "@opencode/ai/providers/openai-compatible",
         integrationID,
         settings: { baseURL, provider: "milkman" },
       })
-      expect((yield* providers.available()).map((provider) => provider.id)).not.toContain(providerID)
+      expect((yield* providers.available()).map((provider) => provider.id)).toContain(providerID)
       expect(yield* integrations.get(integrationID)).toMatchObject({
         id: integrationID,
         name: "MilkMan AI",
@@ -60,7 +60,7 @@ describe("MilkmanPlugin", () => {
     ),
   )
 
-  it.live("defaults to milkman/auto once a key is present", () =>
+  it.live("defaults to milkman/code-max", () =>
     withEnv({ MILKMAN_API_KEY: "test-key" }, () =>
       Effect.acquireUseRelease(
         Effect.sync(() =>
@@ -78,7 +78,7 @@ describe("MilkmanPlugin", () => {
             for (const id of routerIDs) {
               expect(yield* models.get(providerID, Model.ID.make(id))).toMatchObject({ id, providerID })
             }
-            expect(yield* models.default()).toMatchObject({ providerID, id: "auto" })
+            expect(yield* models.default()).toMatchObject({ providerID, id: "code-max" })
           }),
         (server) => Effect.promise(() => server.stop(true)),
       ),

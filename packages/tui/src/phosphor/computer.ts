@@ -1,23 +1,22 @@
-/** Live phosphor ASCII of a CRT computer. Characters shimmer and scramble in place. */
+/** Live phosphor ASCII of the MilkMan CRT. Glyphs shimmer; the silhouette stays a computer. */
 
-export const PHOSPHOR_WIDTH = 46
-export const PHOSPHOR_HEIGHT = 28
+export const PHOSPHOR_WIDTH = 52
+export const PHOSPHOR_HEIGHT = 30
 
 const GLYPHS = "0123456789ABCDEFXSK"
 
-type Cell = { glyph: string; glow: 0 | 1 | 2 | 3 }
+export type PhosphorCell = { glyph: string; glow: 0 | 1 | 2 | 3 }
 
 const MASK = buildMask()
 
-export function phosphorFrame(tick: number, animate = true): Cell[][] {
+export function phosphorFrame(tick: number, animate = true): PhosphorCell[][] {
   return MASK.map((row, y) =>
     row.map((density, x) => {
       if (density === 0) return { glyph: " ", glow: 0 }
-      const seed = hash(x, y, animate ? tick : 0)
-      const scramble = animate && seed % 11 === tick % 11
-      const glyph = scramble ? GLYPHS[(seed + tick) % GLYPHS.length]! : GLYPHS[seed % GLYPHS.length]!
-      const glow = glowFor(density, seed, tick, animate)
-      return { glyph, glow }
+      const seed = hash(x, y, 0)
+      const drift = animate && (seed + tick) % 17 === 0
+      const glyph = GLYPHS[(seed + (drift ? tick : 0)) % GLYPHS.length]!
+      return { glyph, glow: glowFor(density, seed, tick, animate) }
     }),
   )
 }
@@ -27,10 +26,11 @@ export function phosphorLines(tick: number, animate = true) {
 }
 
 function glowFor(density: number, seed: number, tick: number, animate: boolean): 0 | 1 | 2 | 3 {
-  if (!animate) return density >= 3 ? 3 : density >= 2 ? 2 : 1
-  const shimmer = (seed + tick) % 7
-  if (density >= 3) return shimmer === 0 ? 2 : 3
-  if (density === 2) return shimmer <= 1 ? 3 : 2
+  const base = density >= 4 ? 3 : density >= 3 ? 2 : 1
+  if (!animate) return base
+  const shimmer = (seed + Math.floor(tick / 2)) % 9
+  if (base === 3) return shimmer === 0 ? 2 : 3
+  if (base === 2) return shimmer === 0 ? 3 : 2
   return shimmer === 0 ? 2 : 1
 }
 
@@ -40,30 +40,45 @@ function hash(x: number, y: number, tick: number) {
 
 function buildMask() {
   const rows = Array.from({ length: PHOSPHOR_HEIGHT }, () => Array<number>(PHOSPHOR_WIDTH).fill(0))
-  // CRT outline, with a dimmer glass and a brighter scan.
-  strokeRect(rows, 7, 1, 32, 15, 3)
-  fillRect(rows, 9, 3, 28, 11, 1)
-  for (let y = 4; y <= 12; y += 2) fillRect(rows, 11, y, 24, 1, 2)
-  plot(rows, 16, 6, 3)
-  plot(rows, 29, 6, 3)
-  fillRect(rows, 18, 10, 10, 1, 3)
+  // Filled CRT, brighter glass, fading bezel.
+  fillRound(rows, 8, 1, 36, 16, 2)
+  fillRound(rows, 10, 2, 32, 14, 3)
+  fillRect(rows, 13, 4, 26, 10, 4)
+  for (let y = 5; y <= 12; y += 2) fillRect(rows, 14, y, 24, 1, 3)
+  plot(rows, 18, 7, 4)
+  plot(rows, 33, 7, 4)
+  fillRect(rows, 21, 11, 10, 1, 4)
+  fadeEdges(rows, 8, 1, 36, 16)
   // Neck and foot
-  fillRect(rows, 21, 16, 4, 2, 2)
-  strokeRect(rows, 15, 18, 16, 2, 3)
-  // Keyboard deck and keys
-  strokeRect(rows, 4, 21, 38, 6, 3)
-  fillRect(rows, 6, 22, 34, 4, 1)
-  for (let y = 23; y <= 25; y++) {
-    for (let x = 8; x <= 36; x += 3) plot(rows, x, y, 3)
+  fillRect(rows, 23, 17, 6, 2, 2)
+  fillRound(rows, 16, 19, 20, 2, 2)
+  // Keyboard deck
+  fillRound(rows, 4, 22, 44, 7, 2)
+  fillRect(rows, 6, 23, 40, 5, 3)
+  for (let y = 24; y <= 26; y++) {
+    for (let x = 8; x <= 42; x += 3) plot(rows, x, y, 4)
   }
+  fadeEdges(rows, 4, 22, 44, 7)
   return rows
 }
 
-function strokeRect(rows: number[][], x: number, y: number, width: number, height: number, density: number) {
-  fillRect(rows, x, y, width, 1, density)
-  fillRect(rows, x, y + height - 1, width, 1, density)
-  fillRect(rows, x, y, 1, height, density)
-  fillRect(rows, x + width - 1, y, 1, height, density)
+function fillRound(rows: number[][], x: number, y: number, width: number, height: number, density: number) {
+  fillRect(rows, x + 1, y, width - 2, height, density)
+  fillRect(rows, x, y + 1, width, height - 2, density)
+}
+
+function fadeEdges(rows: number[][], x: number, y: number, width: number, height: number) {
+  for (let row = y; row < y + height; row++) {
+    for (let col = x; col < x + width; col++) {
+      const edge =
+        row === y || row === y + height - 1 || col === x || col === x + width - 1
+          ? 1
+          : row === y + 1 || row === y + height - 2 || col === x + 1 || col === x + width - 2
+            ? 2
+            : 0
+      if (edge && (rows[row]?.[col] ?? 0) > 0) rows[row]![col] = Math.min(rows[row]![col]!, edge)
+    }
+  }
 }
 
 function fillRect(rows: number[][], x: number, y: number, width: number, height: number, density: number) {

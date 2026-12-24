@@ -16,11 +16,11 @@ const modelPackage = "@opencode/ai/providers/openai-compatible"
 export const baseURL = "https://milkmaninc.com/api/v1"
 const keyEnv = "MILKMAN_API_KEY"
 const baseURLEnv = "MILKMAN_BASE_URL"
-const defaultModelID = "auto"
-/** Smart-router models that stay listed even after `GET /models` answers. `auto` is the default. */
+const defaultModelID = "code-max"
+/** Smart-router models that stay listed even after `GET /models` answers. `code-max` is the default. */
 const routerModels = [
-  { id: "auto", name: "MilkMan Auto" },
   { id: "code-max", name: "MilkMan Code Max" },
+  { id: "auto", name: "MilkMan Auto" },
   { id: "fast", name: "MilkMan Fast" },
   { id: "free", name: "MilkMan Free" },
 ] as const
@@ -65,7 +65,7 @@ export function make(origin?: string) {
             id: providerID,
             integrationID,
             name: "MilkMan AI",
-            activation: "auto",
+            activation: "enabled",
             package: modelPackage,
             settings: { baseURL: resolveBaseURL(origin), provider: "milkman" },
           },
@@ -112,15 +112,23 @@ export function resolveBaseURL(origin?: string) {
 }
 
 function catalog(listed: readonly RemoteModel[] = []) {
-  const discovered = new Map(listed.map((item) => [item.id, item]))
+  const discovered = new Map(listed.map((item) => [stripProvider(item.id), item]))
   const routers = routerModels.map((item) => withContext(named(item.id, item.name), discovered.get(item.id)))
-  const extras = listed.filter((item) => !routerIDs.has(item.id)).map((item) => remoteModel(item))
+  const extras = listed
+    .filter((item) => !routerIDs.has(stripProvider(item.id)))
+    .map((item) => remoteModel({ ...item, id: stripProvider(item.id) }))
   return [...routers, ...extras]
 }
 
 function named(id: string, name: string) {
   const modelID = Model.ID.make(id)
-  return { ...Model.Info.default(providerID, modelID), name, modelID }
+  return {
+    ...Model.Info.default(providerID, modelID),
+    name,
+    modelID,
+    // Available-model lists sort by release time. Keep the router ahead of catalog defaults.
+    time: { released: routerIDs.has(id) ? 4_000_000_000_000 - routerModels.findIndex((item) => item.id === id) : 0 },
+  }
 }
 
 function remoteModel(item: RemoteModel) {
@@ -140,6 +148,10 @@ function positive(value: number | null | undefined) {
 
 function trimSlash(url: string) {
   return url.replace(/\/+$/, "")
+}
+
+function stripProvider(id: string) {
+  return id.startsWith("milkman/") ? id.slice("milkman/".length) : id
 }
 
 const endpoint = Effect.fnUntraced(function* (origin: string | undefined) {

@@ -10,7 +10,7 @@ export function PhosphorComputer() {
   const [tick, setTick] = createSignal(0)
   const animate = () => config.animations ?? true
   onAnimationTick(
-    () => (animate() ? 90 : undefined),
+    () => (animate() ? 140 : undefined),
     (_delta, ticks) => setTick((value) => value + ticks),
   )
   const glow = (level: 0 | 1 | 2 | 3) => {
