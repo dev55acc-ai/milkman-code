@@ -13,9 +13,9 @@ export function PhosphorComputer() {
     () => (animate() ? 140 : undefined),
     (_delta, ticks) => setTick((value) => value + ticks),
   )
-  const glow = (level: 0 | 1 | 2 | 3) => {
-    if (level >= 3) return theme.text.base
-    if (level === 2) return theme.text.action.primary.selected
+  const glow = (cell: { glow: 0 | 1 | 2 | 3; screen: boolean }) => {
+    if (cell.screen) return theme.text.base
+    if (cell.glow >= 2) return theme.text.action.primary.selected
     return theme.text.muted
   }
 
@@ -24,7 +24,7 @@ export function PhosphorComputer() {
       <For each={phosphorFrame(tick(), animate())}>
         {(row) => (
           <text selectable={false}>
-            <For each={row}>{(cell) => <span style={{ fg: glow(cell.glow) }}>{cell.glyph}</span>}</For>
+            <For each={row}>{(cell) => <span style={{ fg: glow(cell) }}>{cell.glyph}</span>}</For>
           </text>
         )}
       </For>

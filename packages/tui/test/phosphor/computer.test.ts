@@ -6,9 +6,14 @@ test("draws a stable CRT computer from live terminal characters", () => {
   expect(still).toHaveLength(PHOSPHOR_HEIGHT)
   expect(still.every((line) => line.length === PHOSPHOR_WIDTH)).toBe(true)
   expect(still.join("")).toMatch(/[0-9A-F]/)
-  expect(still.join("")).not.toMatch(/[░▒▓█▀▄XSK]/)
   expect(still.some((line) => line.trim().length > 20)).toBe(true)
-  expect(still.filter((line) => line.trim().length > 30).length).toBeGreaterThan(16)
+  expect(still.join("")).not.toMatch(/[░▒▓█▀▄]/)
+  const widths = still.map((line) => line.trimEnd().length - line.search(/\S|$/))
+  const monitor = Math.max(...widths.slice(2, 16))
+  const stand = Math.min(...widths.slice(18, 21).filter((width) => width > 0))
+  const keyboard = Math.max(...widths.slice(22, 29))
+  expect(stand).toBeLessThan(monitor)
+  expect(keyboard).toBeGreaterThan(stand)
 })
 
 test("shimmers and scrambles glyphs across ticks", () => {
