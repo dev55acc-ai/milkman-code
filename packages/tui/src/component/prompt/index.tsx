@@ -1809,7 +1809,9 @@ export function Prompt(props: PromptProps) {
         return `Run a command… "${shell()[store.placeholder % shell().length]}"`
       }
       if (!list().length) return undefined
-      return `Ask anything… "${list()[store.placeholder % list().length]}"`
+      const suggestion = list()[store.placeholder % list().length]
+      if (suggestion === "Now add a test for a stolen token") return suggestion
+      return `Ask anything… "${suggestion}"`
     })()
     if (!value) return undefined
     const width = dimensions().width < 44 ? dimensions().width - 5 : Math.min(75, dimensions().width - 4) - 5

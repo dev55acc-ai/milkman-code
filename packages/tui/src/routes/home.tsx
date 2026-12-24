@@ -1,6 +1,7 @@
 import { Prompt, type PromptRef } from "../component/prompt"
 import { createEffect, createMemo, createSignal, onMount, Show, untrack } from "solid-js"
 import { PhosphorComputer } from "../component/phosphor-computer"
+import { SessionPreview } from "../component/session-preview"
 import { PHOSPHOR_HEIGHT, PHOSPHOR_WIDTH } from "../phosphor/computer"
 import { useArgs } from "../context/args"
 import { useRouteData } from "../context/route"
@@ -18,7 +19,7 @@ import { useExit } from "../context/exit"
 import { FadeInText } from "../component/fade-in-text"
 
 const placeholder = {
-  normal: ["Fix a TODO in the codebase", "What is the tech stack of this project?", "Fix broken tests"],
+  normal: ["Now add a test for a stolen token"],
   shell: ["ls -la", "git status", "pwd"],
 }
 
@@ -85,7 +86,7 @@ export function Home() {
         paddingRight={dimensions().width < 44 ? 1 : 2}
       >
         <box flexGrow={1} minWidth={0} flexDirection="column">
-          <box flexGrow={1} minHeight={0} />
+          <SessionPreview />
           <UpdateNotification />
           <box width="100%" zIndex={1000} flexShrink={0} position="relative">
             <Prompt ref={bind} placeholders={placeholder} disabled={forms().length > 0} />
