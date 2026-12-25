@@ -124,8 +124,9 @@ export function SessionFrame(props: { sessionID: string; verticalTabsWidth: numb
     () =>
       !rightPane() &&
       !fullscreen() &&
-      availableWidth() >= PHOSPHOR_WIDTH + 56 &&
-      dimensions().height >= PHOSPHOR_HEIGHT + 6,
+      dialog.stack.length === 0 &&
+      availableWidth() >= PHOSPHOR_WIDTH + 72 &&
+      dimensions().height >= PHOSPHOR_HEIGHT + 8,
   )
   const toggleSidebar = () => {
     batch(() => {
@@ -374,7 +375,7 @@ export function SessionFrame(props: { sessionID: string; verticalTabsWidth: numb
           minHeight={0}
         >
           <Show when={phosphorVisible()}>
-            <box paddingTop={0} paddingLeft={1} paddingRight={3} height="100%">
+            <box flexDirection="column" justifyContent="flex-end" paddingBottom={1} paddingLeft={1} paddingRight={3} height="100%">
               <PhosphorComputer />
             </box>
           </Show>

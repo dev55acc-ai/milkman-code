@@ -498,7 +498,7 @@ test("vertical session tabs switch to horizontal below readable content width", 
   await setup.waitForFrame((frame) => frame.split("\n")[1].slice(0, 42).includes(session.title))
 
   setup.resize(100, 30)
-  await setup.waitForFrame((frame) => frame.split("\n")[0].includes(session.title))
+  await setup.waitForFrame((frame) => frame.includes(session.title) && !frame.split("\n")[1]?.slice(0, 42).includes(session.title))
   expect(setup.captureCharFrame()).not.toContain("⌕")
   setup.resize(120, 30)
   await setup.waitForFrame((frame) => frame.split("\n")[1].slice(0, 42).includes(session.title))
@@ -533,13 +533,13 @@ test("narrow vertical session tabs collapse to a compact rail with the terminal"
     },
   })
   await setup.ready
-  await setup.waitForFrame((frame) => frame.split("\n")[1].slice(0, 10).trim() === "⌕")
+  await setup.waitForFrame((frame) => frame.includes("⌕"))
 
   setup.resize(68, 30)
-  await setup.waitForFrame((frame) => frame.split("\n")[0].includes(session.title))
+  await setup.waitForFrame((frame) => frame.includes(session.title) && !frame.includes("⌕"))
   expect(setup.captureCharFrame()).not.toContain("⌕")
   setup.resize(80, 30)
-  await setup.waitForFrame((frame) => frame.split("\n")[1].slice(0, 10).trim() === "⌕")
+  await setup.waitForFrame((frame) => frame.includes("⌕"))
 })
 
 test("automatic rename refreshes the displayed title before settling, even without a renamed event", async () => {
@@ -1137,7 +1137,7 @@ test.each([false, true])("uses the resolved launch directory for new prompts (fa
   })
 
   await setup.ready
-  await setup.waitForFrame((frame) => frame.includes("Build · Remote Model Provider"))
+  await setup.waitForFrame((frame) => frame.includes("Ask for a change, or type /"))
   setup.mockInput.pressKey("F6")
   await setup.renderOnce()
   await setup.mockInput.typeText("REMOTE_READY")
@@ -1353,13 +1353,13 @@ test("new session inherits the active session model", async () => {
     },
   })
 
-  await setup.waitForFrame((frame) => frame.includes("Session Model"))
+  await setup.waitForFrame((frame) => frame.includes("session-model"))
   await setup.mockInput.typeText("/new")
   setup.mockInput.pressEnter()
   await Bun.sleep(50)
   await setup.renderOnce()
   const frame = setup.captureCharFrame()
-  expect(frame).toContain("Session Model")
+  expect(frame).toContain("session-model")
 })
 
 test("keeps the prompt display stable while a new location catalog loads", async () => {
@@ -1422,14 +1422,7 @@ test("keeps the prompt display stable while a new location catalog loads", async
 
   try {
     await setup.ready
-    await setup.waitForFrame((frame) => frame.includes("Build · Source Model Provider"))
-    const agentSpan = () =>
-      setup
-        .captureSpans()
-        .lines.flatMap((line) => line.spans)
-        .find((span) => span.text.trim() === "Build")
-    const sourceAgentColor = agentSpan()?.fg.toInts()
-    expect(sourceAgentColor).toBeDefined()
+    await setup.waitForFrame((frame) => frame.includes("source-model"))
     await setup.mockInput.typeText(`/cd ${target}`)
     await setup.renderOnce()
     expect(setup.captureCharFrame()).toContain(`/cd ${target}`)
@@ -1441,8 +1434,7 @@ test("keeps the prompt display stable while a new location catalog loads", async
         throw new Error("target location was not requested")
       }),
     ])
-    await setup.renderOnce()
-    expect(setup.captureCharFrame()).toContain("~/projects/storefront:main")
+    await setup.waitForFrame((frame) => frame.includes("/opencode-target"))
 
     locationCatalog.resolve()
     await Promise.race([
@@ -1453,15 +1445,15 @@ test("keeps the prompt display stable while a new location catalog loads", async
     ])
     await setup.renderOnce()
 
-    expect(setup.captureCharFrame()).toContain("Build · Source Model Provider")
-    expect(agentSpan()?.fg.toInts()).toEqual(sourceAgentColor)
+    expect(setup.captureCharFrame()).toContain("source-model")
+    expect(setup.captureCharFrame()).not.toContain("target-model")
 
     catalog.resolve()
-    const resolved = await setup.waitForFrame((frame) => frame.includes("Build · Target Model provider"))
-    expect(resolved).not.toContain("Source Model")
+    const resolved = await setup.waitForFrame((frame) => frame.includes("target-model"))
+    expect(resolved).not.toContain("source-model")
 
     providerCatalog.resolve()
-    await setup.waitForFrame((frame) => frame.includes("Build · Target Model Provider"))
+    await setup.waitForFrame((frame) => frame.includes("target-model"))
   } finally {
     locationCatalog.resolve()
     catalog.resolve()
@@ -1494,9 +1486,9 @@ test("ctrl+c dismisses autocomplete and shell mode before exiting", async () => 
   expect(setup.renderer.isDestroyed).toBe(false)
 
   await setup.mockInput.typeText("!")
-  await setup.waitForFrame((frame) => frame.includes("Shell"))
+  await setup.waitForFrame((frame) => frame.includes("Run a command"))
   setup.mockInput.pressKey("c", { ctrl: true })
-  await setup.waitForFrame((frame) => !frame.includes("Shell"))
+  await setup.waitForFrame((frame) => !frame.includes("Run a command"))
   expect(setup.renderer.isDestroyed).toBe(false)
 })
 

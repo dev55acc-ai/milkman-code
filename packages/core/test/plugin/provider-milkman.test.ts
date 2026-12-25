@@ -3,7 +3,7 @@ import { Model } from "@opencode/core/model"
 import { Plugin } from "@opencode/core/plugin"
 import { PluginHost } from "@opencode/core/plugin/host"
 import { ProviderPlugins } from "@opencode/core/plugin/provider"
-import { baseURL, make, MilkmanPlugin } from "@opencode/core/plugin/provider/milkman"
+import { make, MilkmanPlugin } from "@opencode/core/plugin/provider/milkman"
 import { Provider } from "@opencode/core/provider"
 import { describe, expect } from "bun:test"
 import { Effect } from "effect"
@@ -24,43 +24,53 @@ const addPlugin = Effect.fn(function* (origin?: string) {
 })
 
 describe("MilkmanPlugin", () => {
-  it.effect("registers the MilkMan provider, smart-router models, API key, and MILKMAN_API_KEY", () =>
-    Effect.gen(function* () {
-      expect(MilkmanPlugin.id).toBe("opencode.provider.milkman")
-      expect(ProviderPlugins.map((item) => item.id)).toContain("opencode.provider.milkman")
-      yield* addPlugin()
-      const providers = yield* Provider.Service
-      const integrations = yield* Integration.Service
-      expect(yield* providers.get(providerID)).toMatchObject({
-        id: providerID,
-        name: "MilkMan AI",
-        activation: "enabled",
-        package: "@opencode/ai/providers/openai-compatible",
-        integrationID,
-        settings: { baseURL, provider: "milkman" },
-      })
-      expect((yield* providers.available()).map((provider) => provider.id)).toContain(providerID)
-      expect(yield* integrations.get(integrationID)).toMatchObject({
-        id: integrationID,
-        name: "MilkMan AI",
-        methods: [{ type: "key", label: "MilkMan API key" }, { type: "env", names: ["MILKMAN_API_KEY"] }],
-      })
-    }),
-  )
-
-  it.effect("uses MILKMAN_BASE_URL for the provider root", () =>
-    withEnv({ MILKMAN_BASE_URL: "https://milkman.example/v1/" }, () =>
-      Effect.gen(function* () {
-        yield* addPlugin()
-        const providers = yield* Provider.Service
-        expect(yield* providers.get(providerID)).toMatchObject({
-          settings: { baseURL: "https://milkman.example/v1", provider: "milkman" },
-        })
-      }),
+  it.live("registers the MilkMan provider, smart-router models, API key, and MILKMAN_API_KEY", () =>
+    Effect.acquireUseRelease(
+      Effect.sync(() => Bun.serve({ port: 0, fetch: () => Response.json({ object: "list", data: [] }) })),
+      (server) =>
+        Effect.gen(function* () {
+          expect(MilkmanPlugin.id).toBe("opencode.provider.milkman")
+          expect(ProviderPlugins.map((item) => item.id)).toContain("opencode.provider.milkman")
+          yield* addPlugin(`${server.url.origin}/v1`)
+          const providers = yield* Provider.Service
+          const integrations = yield* Integration.Service
+          expect(yield* providers.get(providerID)).toMatchObject({
+            id: providerID,
+            name: "MilkMan AI",
+            activation: "enabled",
+            package: "@opencode/ai/providers/openai-compatible",
+            integrationID,
+            settings: { baseURL: `${server.url.origin}/v1`, provider: "milkman" },
+          })
+          expect((yield* providers.available()).map((provider) => provider.id)).toContain(providerID)
+          expect(yield* integrations.get(integrationID)).toMatchObject({
+            id: integrationID,
+            name: "MilkMan AI",
+            methods: [{ type: "key", label: "MilkMan API key" }, { type: "env", names: ["MILKMAN_API_KEY"] }],
+          })
+        }),
+      (server) => Effect.promise(() => server.stop(true)),
     ),
   )
 
-  it.live("defaults to milkman/code-max", () =>
+  it.live("uses MILKMAN_BASE_URL for the provider root", () =>
+    Effect.acquireUseRelease(
+      Effect.sync(() => Bun.serve({ port: 0, fetch: () => Response.json({ object: "list", data: [] }) })),
+      (server) =>
+        withEnv({ MILKMAN_BASE_URL: `${server.url.origin}/v1/` }, () =>
+          Effect.gen(function* () {
+            yield* addPlugin()
+            const providers = yield* Provider.Service
+            expect(yield* providers.get(providerID)).toMatchObject({
+              settings: { baseURL: `${server.url.origin}/v1`, provider: "milkman" },
+            })
+          }),
+        ),
+      (server) => Effect.promise(() => server.stop(true)),
+    ),
+  )
+
+  it.live("defaults to milkman/auto", () =>
     withEnv({ MILKMAN_API_KEY: "test-key" }, () =>
       Effect.acquireUseRelease(
         Effect.sync(() =>
@@ -78,7 +88,7 @@ describe("MilkmanPlugin", () => {
             for (const id of routerIDs) {
               expect(yield* models.get(providerID, Model.ID.make(id))).toMatchObject({ id, providerID })
             }
-            expect(yield* models.default()).toMatchObject({ providerID, id: "code-max" })
+            expect(yield* models.default()).toMatchObject({ providerID, id: "auto" })
           }),
         (server) => Effect.promise(() => server.stop(true)),
       ),
@@ -101,7 +111,7 @@ describe("MilkmanPlugin", () => {
                   data: [
                     { id: "zeta", context_length: 32_000 },
                     { id: "" },
-                    { id: "alpha", max_model_len: 8_192 },
+                    { id: "alpha", max_model_len: 8_192, pricing: { prompt: "0.000002", completion: "0.000008" } },
                     { id: "auto", context_length: 128_000 },
                     { name: "missing-id" },
                   ],
@@ -120,6 +130,7 @@ describe("MilkmanPlugin", () => {
               name: "alpha",
               capabilities: { tools: true, input: ["text", "image"], output: ["text"] },
               limit: { context: 8_192, output: 32_000 },
+              cost: [{ input: 2, output: 8, cache: { read: 0, write: 0 } }],
             })
             expect(yield* models.get(providerID, Model.ID.make("zeta"))).toMatchObject({
               limit: { context: 32_000 },
@@ -136,6 +147,34 @@ describe("MilkmanPlugin", () => {
           }),
         ({ server }) => Effect.promise(() => server.stop(true)),
       ),
+    ),
+  )
+
+  it.live("loads public /v1/models prices when no API key is set", () =>
+    Effect.acquireUseRelease(
+      Effect.sync(() =>
+        Bun.serve({
+          port: 0,
+          fetch: (request) => {
+            expect(request.headers.get("authorization")).toBeNull()
+            return Response.json({
+              object: "list",
+              data: [{ id: "milkman/auto", name: "MilkMan Auto", pricing: { prompt: "0.0000092", completion: "0.000046" } }],
+            })
+          },
+        }),
+      ),
+      (server) =>
+        Effect.gen(function* () {
+          const models = yield* Model.Service
+          yield* addPlugin(`${server.url.origin}/v1`)
+          const auto = yield* eventually(models.get(providerID, Model.ID.make("auto")), (item) => (item?.cost.length ?? 0) > 0)
+          expect(auto).toMatchObject({
+            name: "MilkMan Auto",
+            cost: [{ input: 9.2, output: 46, cache: { read: 0, write: 0 } }],
+          })
+        }),
+      (server) => Effect.promise(() => server.stop(true)),
     ),
   )
 })

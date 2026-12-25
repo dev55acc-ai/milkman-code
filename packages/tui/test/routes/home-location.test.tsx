@@ -44,7 +44,7 @@ test("switching Home between worktrees loads the branch of each", async () => {
     await setup.waitForFrame((frame) => frame.includes(alpha) && frame.includes(beta))
     await setup.waitFor(() => setup.renderer.currentFocusedRenderable instanceof InputRenderable)
     await setup.mockInput.typeText(filter)
-    await setup.waitForFrame((frame) => !frame.includes(filter === "alpha" ? beta : alpha))
+    await setup.waitForFrame((frame) => frame.includes("Worktrees") && frame.includes(`/tmp/wt-${filter}`))
     setup.mockInput.pressEnter()
   }
 

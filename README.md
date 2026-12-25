@@ -36,7 +36,18 @@ MILKMAN_API_KEY=... bash install.sh
 
 ## Authenticate
 
-The built-in `milkman` provider talks to `https://milkmaninc.com/api/v1` (OpenAI-compatible). It reads `MILKMAN_API_KEY` and optional `MILKMAN_BASE_URL`. The smart-router models are `milkman/code-max` (default), `milkman/auto`, `milkman/fast`, and `milkman/free`. Once a key is present, MilkMan Code also loads models from `GET /v1/models` and keeps the router models listed beside that catalog.
+The built-in `milkman` provider talks to `https://milkmaninc.com/api/v1` (OpenAI-compatible). It reads `MILKMAN_API_KEY` and optional `MILKMAN_BASE_URL`. The smart-router models are `milkman/auto` (default), `milkman/code-max`, `milkman/fast`, and `milkman/free`. MilkMan Code loads the live catalog and prices from `GET /v1/models` and keeps the router models listed beside that catalog.
+
+If MilkMan production keys are not set yet, set `OPENROUTER_API_KEY` and leave fallback on. MilkMan Code then runs live frontier models through OpenRouter until a MilkMan key is saved. `/connect` lists MilkMan AI first and OpenRouter second.
+
+Inside the TUI:
+
+- `/connect` saves a provider key
+- `/models` lists live models and prices, and switches the session model
+- `/credits` shows the MilkMan balance, or a clean unconfigured / BYOK status
+- `/route` turns auto routing and fallback on or off
+- `/clear` starts a fresh session
+- `/help` lists commands
 
 In this MilkMan Code fork, run `/connect` and choose **MilkMan AI**. Stock upstream OpenCode does not ship this provider, so its `/connect` list will not show MilkMan unless you add the config below.
 
@@ -101,6 +112,15 @@ Paste this into `opencode.json` for upstream OpenCode, or into this fork if you 
 milkman
 milkman run "Explain how this repository is structured"
 ```
+
+From a checkout, before a release binary is installed:
+
+```bash
+bun install
+bun run --cwd packages/cli src/index.ts
+```
+
+Set `MILKMAN_API_KEY` for the MilkMan router. If that key is not ready, set `OPENROUTER_API_KEY` and leave fallback on.
 
 `milkman` and `opencode` are the same program. Help text uses whichever name you invoked.
 

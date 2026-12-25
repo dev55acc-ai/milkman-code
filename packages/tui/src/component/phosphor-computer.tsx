@@ -14,8 +14,7 @@ export function PhosphorComputer() {
     (_delta, ticks) => setTick((value) => value + ticks),
   )
   const glow = (cell: { glow: 0 | 1 | 2 | 3; screen: boolean }) => {
-    if (cell.screen) return theme.text.base
-    if (cell.glow >= 2) return theme.text.action.primary.selected
+    if (cell.screen || cell.glow >= 2) return theme.text.action.primary.selected
     return theme.text.muted
   }
 

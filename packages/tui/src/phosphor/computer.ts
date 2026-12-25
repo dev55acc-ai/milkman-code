@@ -1,57 +1,51 @@
-/** Phosphor CRT sampled from the approved still. Luminance becomes hex glyphs that follow the silhouette. */
+/** Violet phosphor computer drawn for the approved v2 still. */
 
-export const PHOSPHOR_WIDTH = 54
-export const PHOSPHOR_HEIGHT = 30
+export const PHOSPHOR_WIDTH = 38
+export const PHOSPHOR_HEIGHT = 22
 
-const BODY = "0123456789ABCDEFXSK"
-const FADE = ".:·"
+const BODY = "0123456789abcdef"
 
-/** 0 is black. 1-15 are sampled phosphor density from the approved computer. */
-const DENSITY = [
-  "000000000000000000000112222333467777788777400000000000",
-  "000000000000001223335789aabcc8acddadcccaca641000000000",
-  "0000000000234589abcddddddddcdccbaa98779bca631100000000",
-  "0000000003accccaccddcbcca9877655443445acc9533310000000",
-  "0000000015bdba987777878976555433222236acda533441000000",
-  "0000000025bc9543367889a999877655433337ccdb632454200000",
-  "0000000028cc843479abccdcccbbb887655449ddda522334530000",
-  "0000000039cb9649bcdedddddddddaa976655addda532233442100",
-  "0000000139bba75bdeefeeeeeedddcba976559dcca532222343100",
-  "000000014abcb88cddeeeeeeeeddccba97656adcb9532222332100",
-  "000000014bbcb99ddcddddddddddcbba97656adbb9532222232100",
-  "000000014ccba78cccddcdddcccccba9875559cbb9532222232100",
-  "000000025ccc966abbcddcdccbbbba99865548cbb9531222232100",
-  "000000015cca74489ababbaaa9988877765548ba98521222331000",
-  "000000014dc963367898888867767767655569a986322222231000",
-  "000000014ab9863557778788778798a98878abba97432232321000",
-  "000000024bbacb889889bcccdedddcddddbdeeca97443222231000",
-  "000000025accddcdebcddeedeedddcdddcbbbba996443222231100",
-  "000000025adcbbbddcbbbccabdcbaaaaa998898754332222331000",
-  "000000002565555557666776776775555555544343322110000000",
-  "0000000003799acddcccbbbcaaaa999a99a99999a99a6432331000",
-  "00000000149accddededdddcddda76687676677689884322221000",
-  "00000012369bbbcedeeddeedddca88bcaaa9aaaaba995321233200",
-  "0000037bbcdddedddddddddcddddbbdcbdcbbacccba96322232200",
-  "000049cdcdedddccdccddddbcddecdeccecddcdddddcbb84332100",
-  "0004adddbbcccbbbddcddccbbbbcbcccddbddcccccdbbc73231000",
-  "0037bbaa999aaaaba9aaabb999aba9aabb9bb99a9ba89842110000",
-  "0257a9888888888888899a98899999999999999889787521000000",
-  "024577776676666667777887788887887777776556675310000000",
-  "002344443444444445555555566665666655544444553100000000",
-].map((row) => [...row].map((digit) => Number.parseInt(digit, 16)))
+/**
+ * Hex silhouette of the approved CRT: monitor, face, stand, and keyboard.
+ * Spaces stay black. Digits are the phosphor body.
+ */
+const ART = [
+  "                                      ",
+  "      88888888888888888888888888      ",
+  "     8a888888888888888888888888a8     ",
+  "     8a8                      8a8     ",
+  "     8a8    ee          ee    8a8     ",
+  "     8a8    ee          ee    8a8     ",
+  "     8a8                      8a8     ",
+  "     8a8      eeeeeeeeee      8a8     ",
+  "     8a8                      8a8     ",
+  "     8a888888888888888888888888a8     ",
+  "      88888888888888888888888888      ",
+  "               88888888               ",
+  "               88888888               ",
+  "          888888888888888888          ",
+  "     8888888888888888888888888888     ",
+  "     8 8 8 8 8 8 8 8 8 8 8 8 8 8      ",
+  "     8888888888888888888888888888     ",
+  "                                      ",
+  "                                      ",
+  "                                      ",
+  "                                      ",
+  "                                      ",
+]
 
 export type PhosphorCell = { glyph: string; glow: 0 | 1 | 2 | 3; screen: boolean }
 
 export function phosphorFrame(tick: number, animate = true): PhosphorCell[][] {
-  return DENSITY.map((row, y) =>
-    row.map((density, x) => {
-      if (density === 0) return { glyph: " ", glow: 0, screen: false }
+  return ART.map((row, y) =>
+    [...row].map((glyph, x) => {
+      if (glyph === " ") return { glyph: " ", glow: 0, screen: false }
       const seed = hash(x, y, 0)
-      const drift = animate && density >= 4 && (seed + tick) % 31 === 0
-      const palette = density <= 2 ? FADE : BODY
-      const glyph = palette[(seed + (drift ? tick : 0)) % palette.length]!
-      const screen = y >= 3 && y <= 17 && density >= 9
-      return { glyph, glow: glowFor(density, seed, tick, animate), screen }
+      const screen = y >= 3 && y <= 8 && x >= 8 && x <= 29
+      const shimmer = animate && (seed + tick) % 23 === 0
+      const drawn = shimmer ? BODY[(seed + tick) % BODY.length]! : glyph
+      const glow = glowFor(glyph, seed, tick, animate)
+      return { glyph: drawn, glow, screen }
     }),
   )
 }
@@ -60,13 +54,13 @@ export function phosphorLines(tick: number, animate = true) {
   return phosphorFrame(tick, animate).map((row) => row.map((cell) => cell.glyph).join(""))
 }
 
-function glowFor(density: number, seed: number, tick: number, animate: boolean): 0 | 1 | 2 | 3 {
-  const base = density >= 9 ? 3 : density >= 4 ? 2 : 1
+function glowFor(glyph: string, seed: number, tick: number, animate: boolean): 0 | 1 | 2 | 3 {
+  const base = glyph === "e" || glyph === "a" ? 3 : glyph === "8" ? 2 : 1
   if (!animate) return base
-  const shimmer = (seed + Math.floor(tick / 2)) % 15
-  if (base === 3) return shimmer === 0 ? 2 : 3
-  if (base === 2) return shimmer === 0 ? 3 : 2
-  return shimmer === 0 ? 2 : 1
+  const shimmer = (seed + Math.floor(tick / 2)) % 19
+  if (shimmer !== 0) return base
+  if (base === 3) return 2
+  return 3
 }
 
 function hash(x: number, y: number, tick: number) {

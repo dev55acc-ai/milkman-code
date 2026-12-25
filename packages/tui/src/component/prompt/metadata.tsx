@@ -27,7 +27,7 @@ export function PromptMetadataRow(props: {
   const layout = createMemo(() => {
     if (props.mode === "shell") return { agent: props.agent ?? "Shell", model: "" }
     if (props.provider === "MilkMan AI" || props.provider === "milkman") {
-      return { agent: "Build", model: "MilkMan Code Max" }
+      return { agent: "Build", model: props.model || "MilkMan Auto" }
     }
     return promptMetadataLayout({
       width: measured() ?? Math.max(0, dimensions().width - (dimensions().width < 44 ? 9 : 13)),

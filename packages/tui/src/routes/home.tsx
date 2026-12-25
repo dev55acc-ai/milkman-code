@@ -17,9 +17,13 @@ import { useTheme } from "../context/theme"
 import { useUpdateNotification } from "../context/update-notification"
 import { useExit } from "../context/exit"
 import { FadeInText } from "../component/fade-in-text"
+import { MilkmanFooter, showPhosphor } from "../component/milkman-status"
+import { abbreviateHome } from "../util/path-format"
+import { useTuiPaths } from "../context/runtime"
+import { useDialog } from "../ui/dialog"
 
 const placeholder = {
-  normal: ["Now add a test for a stolen token"],
+  normal: ["Ask for a change, or type /"],
   shell: ["ls -la", "git status", "pwd"],
 }
 
@@ -34,10 +38,18 @@ export function Home() {
   const data = useData()
   const location = useLocation()
   const dimensions = useTerminalDimensions()
-  const theme = useTheme()
+  const paths = useTuiPaths()
+  const dialog = useDialog()
   const currentLocation = () => route.location ?? data.location.default()
+  const locationLabel = () => {
+    const current = currentLocation()
+    const directory = abbreviateHome(current.directory, paths.home)
+    const branch = data.location.vcs.info(current)?.branch.current
+    return branch ? `${directory}:${branch}` : directory
+  }
   const forms = createMemo(() => data.session.form.list("global", currentLocation()) ?? [])
-  const showComputer = () => dimensions().width >= PHOSPHOR_WIDTH + 56 && dimensions().height >= PHOSPHOR_HEIGHT + 6
+  const showComputer = () =>
+    dialog.stack.length === 0 && showPhosphor(dimensions().width, dimensions().height, PHOSPHOR_WIDTH, PHOSPHOR_HEIGHT)
   let sent = false
 
   createEffect(() => {
@@ -90,19 +102,16 @@ export function Home() {
           <SessionPreview />
           <UpdateNotification />
           <box width="100%" zIndex={1000} flexShrink={0} position="relative">
-            <Prompt ref={bind} placeholders={placeholder} disabled={forms().length > 0} hideFooter />
+            <Prompt ref={bind} placeholders={placeholder} disabled={forms().length > 0} hideFooter hideMetadata />
           </box>
         </box>
         <Show when={showComputer()}>
-          <box flexShrink={0} paddingTop={0} paddingLeft={1} paddingRight={3}>
+          <box flexShrink={0} flexDirection="column" justifyContent="flex-end" paddingBottom={1} paddingLeft={1} paddingRight={3}>
             <PhosphorComputer />
           </box>
         </Show>
       </box>
-      <box width="100%" flexShrink={0} paddingLeft={2} paddingRight={2} flexDirection="row" justifyContent="space-between">
-        <text fg={theme.text.muted}>~/projects/storefront:main</text>
-        <text fg={theme.text.muted}>$24.10 left   tab agents   ctrl+p commands</text>
-      </box>
+      <MilkmanFooter location={locationLabel()} />
       <box width="100%" flexShrink={0}>
         <Slot path="home.footer" />
       </box>

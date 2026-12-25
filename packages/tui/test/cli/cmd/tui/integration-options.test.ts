@@ -26,6 +26,7 @@ describe("integrationOptions", () => {
         integration({ id: "claude-agent", name: "Claude Agent" }),
         integration({ id: "anthropic", name: "Anthropic" }),
         integration({ id: "milkman", name: "MilkMan AI" }),
+        integration({ id: "openrouter", name: "OpenRouter" }),
         integration({ id: "opencode", name: "OpenCode Zen" }),
         integration({
           id: "opencode-go",
@@ -33,7 +34,17 @@ describe("integrationOptions", () => {
           connections: [{ type: "credential", id: "go", label: "Go", method: "key" }],
         }),
       ]).map((item) => item.id),
-    ).toEqual(["milkman", "opencode", "opencode-go", "openai", "anthropic", "github-copilot", "mistral", "custom-z"])
+    ).toEqual([
+      "milkman",
+      "openrouter",
+      "opencode",
+      "opencode-go",
+      "openai",
+      "anthropic",
+      "github-copilot",
+      "mistral",
+      "custom-z",
+    ])
   })
 
   test("offers Claude Agent's sign-in from Anthropic's row, ahead of the API key", () => {

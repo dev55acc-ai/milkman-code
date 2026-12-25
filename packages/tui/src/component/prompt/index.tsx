@@ -114,6 +114,7 @@ export type PromptProps = {
     shell?: string[]
   }
   hideFooter?: boolean
+  hideMetadata?: boolean
 }
 
 export type PromptRef = {
@@ -1811,7 +1812,7 @@ export function Prompt(props: PromptProps) {
       }
       if (!list().length) return undefined
       const suggestion = list()[store.placeholder % list().length]
-      if (suggestion === "Now add a test for a stolen token") return suggestion
+      if (suggestion === "Ask for a change, or type /") return suggestion
       return `Ask anything… "${suggestion}"`
     })()
     if (!value) return undefined
@@ -2067,7 +2068,7 @@ export function Prompt(props: PromptProps) {
               cursorColor={disabled() ? theme.background.raised.base : theme.text.base}
               syntaxStyle={syntax()}
             />
-            <box flexDirection="row" flexShrink={0} paddingTop={1} gap={1} justifyContent="space-between">
+            <box flexDirection="row" flexShrink={0} paddingTop={1} gap={1} justifyContent="space-between" visible={props.hideMetadata !== true || store.mode === "shell"}>
               <PromptMetadataRow
                 mode={store.mode}
                 agent={agentLabel()}
