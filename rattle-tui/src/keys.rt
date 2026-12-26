@@ -1,0 +1,359 @@
+//! Terminal input decoder. Bytes arrive in arbitrary pieces, so an unfinished
+//! sequence waits in the buffer until more bytes come or flush() gives up on it.
+
+pub enum Key {
+    Char(char),
+    Enter,
+    Newline,
+    Tab,
+    Backspace,
+    Delete,
+    Left,
+    Right,
+    Up,
+    Down,
+    WordLeft,
+    WordRight,
+    Home,
+    End,
+    PageUp,
+    PageDown,
+    KillToEnd,
+    KillToStart,
+    KillWord,
+    Interrupt,
+    Expand,
+    Swarm,
+    Eof,
+    Esc,
+    Paste(String),
+}
+
+pub struct Decoder {
+    buf: Vec<u8>,
+    at: usize,
+    paste: Option<Vec<u8>>,
+}
+
+/// Outcome of looking at the front of the buffer.
+enum Step {
+    Got(Key, usize),
+    Skip(usize),
+    Wait,
+}
+
+const PASTE_END: [u8; 6] = [27, b'[', b'2', b'0', b'1', b'~'];
+
+impl Decoder {
+    pub fn new() -> Decoder {
+        Decoder { buf: Vec::new(), at: 0, paste: None }
+    }
+
+    pub fn feed(&mut self, bytes: &[u8]) {
+        self.buf.extend_from_slice(bytes);
+    }
+
+    pub fn waiting(&self) -> bool {
+        self.at < self.buf.len()
+    }
+
+    pub fn pasting(&self) -> bool {
+        self.paste.is_some()
+    }
+
+    pub fn next(&mut self) -> Option<Key> {
+        loop {
+            if self.paste.is_some() {
+                return self.next_paste();
+            }
+            if self.at >= self.buf.len() {
+                self.buf.clear();
+                self.at = 0;
+                return None;
+            }
+            match step(&self.buf[self.at..]) {
+                Step::Got(key, n) => {
+                    self.at += n;
+                    return Some(key);
+                }
+                Step::Skip(0) => {
+                    self.at += 6; // ESC [ 2 0 0 ~
+                    self.paste = Some(Vec::new());
+                }
+                Step::Skip(n) => self.at += n,
+                Step::Wait => return None,
+            }
+        }
+    }
+
+    fn next_paste(&mut self) -> Option<Key> {
+        let mut body = match self.paste.take() {
+            Some(b) => b,
+            None => return None,
+        };
+        let n = self.buf.len();
+        let mut i = self.at;
+        while i < n {
+            if self.buf[i] == 27 {
+                let rest = &self.buf[i..];
+                if rest.len() < 6 && PASTE_END.starts_with(rest) {
+                    break; // maybe the end marker, cut by a read
+                }
+                if rest.starts_with(&PASTE_END) {
+                    self.at = i + 6;
+                    return Some(Key::Paste(paste_text(&body)));
+                }
+            }
+            body.push(self.buf[i]);
+            i += 1;
+        }
+        self.at = i;
+        self.paste = Some(body);
+        if self.at >= n {
+            self.buf.clear();
+            self.at = 0;
+        }
+        None
+    }
+
+    /// Nothing followed for a while. A lone ESC was the Esc key, an unfinished
+    /// sequence is dropped, and an unterminated paste ends.
+    pub fn flush(&mut self) -> Option<Key> {
+        let lone = self.buf.len() - self.at == 1 && self.buf[self.at] == 27;
+        self.buf.clear();
+        self.at = 0;
+        if let Some(body) = self.paste.take() {
+            return Some(Key::Paste(paste_text(&body)));
+        }
+        if lone { Some(Key::Esc) } else { None }
+    }
+}
+
+fn paste_text(bytes: &[u8]) -> String {
+    let text = String::from_utf8_lossy(bytes).to_string();
+    let mut out = String::new();
+    let mut cr = false;
+    for c in text.chars() {
+        if c == '\n' && cr {
+            cr = false;
+            continue;
+        }
+        cr = c == '\r';
+        if c == '\r' || c == '\n' {
+            out.push('\n');
+        } else if c == '\t' {
+            out.push_str("    ");
+        } else if (c as u32) >= 0x20 && !((c as u32) >= 0x7f && (c as u32) < 0xa0) {
+            out.push(c);
+        }
+    }
+    out
+}
+
+fn step(b: &[u8]) -> Step {
+    let c = b[0];
+    if c == 27 {
+        return escape(b);
+    }
+    if c < 32 || c == 127 {
+        return match control(c) {
+            Some(k) => Step::Got(k, 1),
+            None => Step::Skip(1),
+        };
+    }
+    let n = utf8_len(c);
+    if n == 0 {
+        return Step::Skip(1);
+    }
+    let mut i = 1;
+    while i < n {
+        if i >= b.len() {
+            return Step::Wait;
+        }
+        if b[i] & 0xc0 != 0x80 {
+            return Step::Skip(i);
+        }
+        i += 1;
+    }
+    match std::str::from_utf8(&b[..n]) {
+        Ok(s) => match s.chars().next() {
+            Some(ch) if n > 1 && (ch as u32) < 0xa0 => Step::Skip(n),
+            Some(ch) => Step::Got(Key::Char(ch), n),
+            None => Step::Skip(n),
+        },
+        Err(_) => Step::Skip(1),
+    }
+}
+
+fn utf8_len(c: u8) -> usize {
+    if c < 0x80 {
+        1
+    } else if c >= 0xc2 && c < 0xe0 {
+        2
+    } else if c >= 0xe0 && c < 0xf0 {
+        3
+    } else if c >= 0xf0 && c < 0xf5 {
+        4
+    } else {
+        0
+    }
+}
+
+fn control(c: u8) -> Option<Key> {
+    match c {
+        1 => Some(Key::Home),
+        2 => Some(Key::Left),
+        3 => Some(Key::Interrupt),
+        4 => Some(Key::Eof),
+        5 => Some(Key::End),
+        6 => Some(Key::Right),
+        7 => Some(Key::Swarm),
+        8 | 127 => Some(Key::Backspace),
+        9 => Some(Key::Tab),
+        10 => Some(Key::Newline),
+        11 => Some(Key::KillToEnd),
+        13 => Some(Key::Enter),
+        14 => Some(Key::Down),
+        15 => Some(Key::Expand),
+        16 => Some(Key::Up),
+        21 => Some(Key::KillToStart),
+        23 => Some(Key::KillWord),
+        27 => Some(Key::Esc),
+        _ => None,
+    }
+}
+
+fn escape(b: &[u8]) -> Step {
+    if b.len() < 2 {
+        return Step::Wait;
+    }
+    match b[1] {
+        b'[' => csi(b),
+        b'O' => {
+            if b.len() < 3 {
+                return Step::Wait;
+            }
+            match arrow(b[2], 1) {
+                Some(k) => Step::Got(k, 3),
+                None => Step::Skip(3),
+            }
+        }
+        13 | 10 => Step::Got(Key::Newline, 2),
+        8 | 127 => Step::Got(Key::KillWord, 2),
+        b'b' => Step::Got(Key::WordLeft, 2),
+        b'f' => Step::Got(Key::WordRight, 2),
+        27 => Step::Got(Key::Esc, 1),
+        _ => Step::Skip(2),
+    }
+}
+
+fn csi(b: &[u8]) -> Step {
+    // Up to three numeric parameters. A ':' starts a subparameter, ignored here.
+    let mut p = [0u32; 3];
+    let mut k = 0;
+    let mut sub = false;
+    let mut i = 2;
+    while i < b.len() {
+        let c = b[i];
+        if c >= 0x40 && c <= 0x7e {
+            let n = i + 1;
+            if c == b'~' && p[0] == 200 {
+                return if n == 6 { Step::Skip(0) } else { Step::Skip(n) };
+            }
+            return match csi_key(c, p) {
+                Some(key) => Step::Got(key, n),
+                None => Step::Skip(n),
+            };
+        }
+        if c < 0x20 {
+            return Step::Skip(i); // broken off by another sequence
+        }
+        if c == b';' {
+            k += 1;
+            sub = false;
+        } else if c == b':' {
+            sub = true;
+        } else if c >= b'0' && c <= b'9' && k < 3 && !sub && p[k] < 100_000_000 {
+            p[k] = p[k] * 10 + (c - b'0') as u32;
+        }
+        i += 1;
+        if i > 64 {
+            return Step::Skip(i);
+        }
+    }
+    Step::Wait
+}
+
+fn csi_key(last: u8, p: [u32; 3]) -> Option<Key> {
+    let mods = if p[1] > 0 { p[1] - 1 } else { 0 };
+    let word = mods & 6 != 0; // Alt or Ctrl
+    if last == b'u' {
+        return modified(p[0], mods);
+    }
+    if last != b'~' {
+        return arrow(last, if word { 5 } else { 1 });
+    }
+    match p[0] {
+        1 | 7 => Some(Key::Home),
+        4 | 8 => Some(Key::End),
+        3 => Some(Key::Delete),
+        5 => Some(Key::PageUp),
+        6 => Some(Key::PageDown),
+        27 => modified(p[2], mods),
+        _ => None,
+    }
+}
+
+/// A key reported by code point, from the kitty protocol or modifyOtherKeys.
+fn modified(code: u32, mods: u32) -> Option<Key> {
+    let ctrl = mods & 4 != 0;
+    let alt = mods & 2 != 0;
+    match code {
+        13 | 57414 => return Some(if mods & 7 != 0 { Key::Newline } else { Key::Enter }),
+        27 => return Some(Key::Esc),
+        9 => return Some(Key::Tab),
+        127 | 8 => return Some(if ctrl || alt { Key::KillWord } else { Key::Backspace }),
+        57417 => return Some(if ctrl || alt { Key::WordLeft } else { Key::Left }),
+        57418 => return Some(if ctrl || alt { Key::WordRight } else { Key::Right }),
+        57419 => return Some(Key::Up),
+        57420 => return Some(Key::Down),
+        57421 => return Some(Key::PageUp),
+        57422 => return Some(Key::PageDown),
+        57423 => return Some(Key::Home),
+        57424 => return Some(Key::End),
+        57426 => return Some(Key::Delete),
+        _ => {}
+    }
+    if ctrl && code >= 97 && code <= 122 {
+        return control((code - 96) as u8);
+    }
+    if alt {
+        return if code == 98 {
+            Some(Key::WordLeft)
+        } else if code == 102 {
+            Some(Key::WordRight)
+        } else {
+            None
+        };
+    }
+    if ctrl || code < 32 || code >= 57344 && code < 63744 {
+        return None;
+    }
+    match char::from_u32(code) {
+        Some(c) => Some(Key::Char(c)),
+        None => None,
+    }
+}
+
+fn arrow(c: u8, mods: u32) -> Option<Key> {
+    match c {
+        b'A' => Some(Key::Up),
+        b'B' => Some(Key::Down),
+        b'C' => Some(if mods > 1 { Key::WordRight } else { Key::Right }),
+        b'D' => Some(if mods > 1 { Key::WordLeft } else { Key::Left }),
+        b'H' => Some(Key::Home),
+        b'F' => Some(Key::End),
+        b'M' => Some(Key::Enter),
+        _ => None,
+    }
+}

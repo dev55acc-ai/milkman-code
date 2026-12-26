@@ -1,0 +1,176 @@
+//! Styled rows: what every kind of transcript block and card is laid out into.
+
+use crate::ffi;
+use crate::markdown::State;
+use crate::theme;
+
+/// A run of one style. It shows lit when that is set, else a range of the
+/// block's own text, so long replies aren't stored twice.
+#[derive(Clone)]
+pub struct Span {
+    pub from: usize,
+    pub to: usize,
+    pub lit: String,
+    pub fg: u32,
+    pub bg: u32, // theme::BG means the row's fill
+    pub attrs: i32,
+}
+
+pub fn lit(text: &str, fg: u32, attrs: i32) -> Span {
+    Span { from: 0, to: 0, lit: text.to_string(), fg, bg: theme::BG, attrs }
+}
+
+#[derive(Clone)]
+pub struct Row {
+    pub at: usize, // where the row starts in the block's text
+    pub st: State, // and the Markdown state there, so layout can resume
+    pub spans: Vec<Span>,
+    pub fill: u32,
+}
+
+impl Row {
+    pub fn new(at: usize, st: State, fill: u32) -> Row {
+        Row { at, st, spans: Vec::new(), fill }
+    }
+
+    pub fn of(spans: Vec<Span>, fill: u32) -> Row {
+        Row { at: 0, st: State::new(), spans, fill }
+    }
+
+    pub fn width(&self, text: &str) -> usize {
+        self.spans.iter().map(|s| ffi::text_width(if s.lit.is_empty() { &text[s.from..s.to] } else { s.lit.as_str() })).sum()
+    }
+
+    pub fn draw(&self, text: &str, x: usize, y: usize, width: usize) {
+        if self.fill != theme::BG {
+            ffi::put(x, y, &" ".repeat(width), theme::TEXT, self.fill, theme::PLAIN, width);
+        }
+        let mut used = 0;
+        for s in self.spans.iter() {
+            if used >= width {
+                break;
+            }
+            let shown = if s.lit.is_empty() { &text[s.from..s.to] } else { s.lit.as_str() };
+            let bg = if s.bg == theme::BG { self.fill } else { s.bg };
+            used += ffi::put(x + used, y, shown, s.fg, bg, s.attrs, width - used);
+        }
+    }
+}
+
+/// Word-wrap text from a byte offset, which must start a line.
+pub fn wrap(text: &str, from: usize, width: usize, out: &mut Vec<(usize, usize)>) {
+    let mut start = from;
+    let mut w = 0;
+    let mut space: Option<usize> = None; // last space on this line
+    for (k, c) in text[from..].char_indices() {
+        let i = from + k;
+        if c == '\n' {
+            out.push((start, i));
+            start = i + 1;
+            w = 0;
+            space = None;
+            continue;
+        }
+        let cw = ffi::width(c);
+        if w + cw > width && c == ' ' {
+            out.push((start, i)); // the break replaces this space
+            start = i + 1;
+            w = 0;
+            space = None;
+            continue;
+        }
+        while w + cw > width && i > start {
+            match space {
+                Some(s) => {
+                    out.push((start, s));
+                    start = s + 1;
+                    w = ffi::text_width(&text[start..i]);
+                    space = None;
+                }
+                None => {
+                    out.push((start, i));
+                    start = i;
+                    w = 0;
+                }
+            }
+        }
+        if c == ' ' && i > start {
+            space = Some(i);
+        }
+        w += cw;
+    }
+    out.push((start, text.len()));
+}
+
+/// The start of text, with an ellipsis when it doesn't fit in width columns.
+pub fn clip(text: &str, width: usize) -> String {
+    let mut w = 0;
+    let mut fits = 0; // bytes that leave room for the ellipsis
+    for (i, c) in text.char_indices() {
+        let cw = ffi::width(c);
+        if w + cw > width {
+            let mut out = text[..fits].to_string();
+            if width > 0 {
+                out.push('…');
+            }
+            return out;
+        }
+        w += cw;
+        if w + 1 <= width {
+            fits = i + c.len_utf8();
+        }
+    }
+    text.to_string()
+}
+
+/// Drop terminal escape sequences and control characters. Tool output is often
+/// colored, and none of it may reach the terminal as commands.
+pub fn clean(text: &str) -> String {
+    let mut plain = true;
+    for b in text.bytes() {
+        if b < 32 && b != b'\n' || b == 127 {
+            plain = false;
+            break;
+        }
+    }
+    if plain {
+        return text.to_string();
+    }
+    let mut out = String::new();
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' {
+            match chars.peek() {
+                Some('[') => {
+                    chars.next();
+                    while let Some(d) = chars.next() {
+                        if d >= '@' && d <= '~' {
+                            break;
+                        }
+                    }
+                }
+                Some(']') => {
+                    while let Some(d) = chars.next() {
+                        if d == '\x07' {
+                            break;
+                        }
+                        if d == '\x1b' {
+                            chars.next();
+                            break;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        } else if c == '\r' {
+            if chars.peek() != Some(&'\n') {
+                out.push('\n');
+            }
+        } else if c == '\t' {
+            out.push_str("    ");
+        } else if c == '\n' || (c as u32) >= 32 && c as u32 != 127 {
+            out.push(c);
+        }
+    }
+    out
+}

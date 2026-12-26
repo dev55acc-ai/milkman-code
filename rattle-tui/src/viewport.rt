@@ -1,0 +1,482 @@
+//! Transcript with unlimited scrollback. Each block caches its rows, and new text
+//! only lays out the last row again, so streaming stays cheap in a long conversation.
+
+use crate::ffi;
+use crate::markdown;
+use crate::markdown::State as Mark;
+use crate::rows::{clean, wrap, Row, Span};
+use crate::theme;
+use crate::tools::Card;
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum Kind {
+    User,
+    Reply,
+    Thinking,
+    Tool,
+    Diff,
+    Error,
+    Notice,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum State {
+    Running,
+    Done,
+    Failed,
+}
+
+/// Part of a session's history, as the server tells it.
+pub struct Entry {
+    pub kind: Kind,
+    pub key: String,
+    pub text: String,
+    pub card: Option<Card>,
+    pub state: State,
+}
+
+pub struct Block {
+    kind: Kind,
+    key: String, // server id that later events refer to, or empty
+    text: String,
+    card: Option<Card>,
+    state: State,
+    whole: bool, // no more text will come
+    rows: Vec<Row>,
+    width: usize, // width the rows were laid out for; 0 means never
+}
+
+impl Block {
+    fn lay(&mut self, width: usize, open: bool) {
+        self.width = width;
+        self.rows.clear();
+        match &self.card {
+            Some(card) => self.rows = card.layout(self.state == State::Failed, open || self.kind == Kind::Diff, width),
+            None => self.extend(),
+        }
+    }
+
+    /// Lay out from the last row on. Rows before it are final, since each break
+    /// depends only on the text up to it.
+    fn extend(&mut self) {
+        if self.kind == Kind::Reply {
+            markdown::layout(&self.text, self.whole, self.width, &mut self.rows);
+            return;
+        }
+        let (fg, attrs) = match self.kind {
+            Kind::User => (theme::GOLD, theme::PLAIN),
+            Kind::Thinking => (theme::DIM, theme::ITALIC),
+            Kind::Error => (theme::RED, theme::PLAIN),
+            _ => (theme::DIM, theme::PLAIN),
+        };
+        let from = self.rows.pop().map_or(0, |r| r.at);
+        let mut lines = Vec::new();
+        wrap(&self.text, from, self.width, &mut lines);
+        for (from, to) in lines {
+            let mut row = Row::new(from, Mark::new(), theme::BG);
+            row.spans.push(Span { from, to, lit: String::new(), fg, bg: theme::BG, attrs });
+            self.rows.push(row);
+        }
+    }
+
+    fn append(&mut self, more: &str) {
+        self.text.push_str(more);
+        self.whole = false;
+        self.extend();
+    }
+
+    /// Rows on screen, with the blank row that follows.
+    fn height(&self) -> usize {
+        self.rows.len() + 1
+    }
+}
+
+pub struct Viewport {
+    blocks: Vec<Block>,
+    top: usize,
+    follow: bool,
+    width: usize,
+    height: usize,
+    open: bool, // cards show everything
+}
+
+const GUTTER: usize = 3;
+
+impl Viewport {
+    pub fn new() -> Viewport {
+        Viewport { blocks: Vec::new(), top: 0, follow: true, width: 80, height: 20, open: false }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.blocks.is_empty()
+    }
+
+    pub fn clear(&mut self) {
+        self.blocks.clear();
+        self.top = 0;
+        self.follow = true;
+    }
+
+    pub fn push(&mut self, kind: Kind, key: &str, text: &str) {
+        let at = self.blocks.len();
+        self.insert(at, kind, key, text, None, State::Running);
+    }
+
+    /// A finished card, such as one file of a diff.
+    pub fn push_card(&mut self, kind: Kind, card: Card) {
+        let at = self.blocks.len();
+        self.insert(at, kind, "", "", Some(card), State::Done);
+    }
+
+    fn insert(&mut self, at: usize, kind: Kind, key: &str, text: &str, card: Option<Card>, state: State) {
+        let mut block = Block {
+            kind,
+            key: key.to_string(),
+            text: clean(text),
+            card,
+            state,
+            whole: false,
+            rows: Vec::new(),
+            width: 0,
+        };
+        block.lay(self.width, self.open);
+        self.blocks.insert(at, block);
+    }
+
+    // Events nearly always refer to a recent block, so search from the end.
+    fn find(&self, key: &str) -> Option<usize> {
+        let mut i = self.blocks.len();
+        while i > 0 {
+            i -= 1;
+            if self.blocks[i].key == key {
+                return Some(i);
+            }
+        }
+        None
+    }
+
+    pub fn has(&self, key: &str) -> bool {
+        !key.is_empty() && self.find(key).is_some()
+    }
+
+    /// Add streamed text to the block with this key, creating it if needed.
+    pub fn stream(&mut self, kind: Kind, key: &str, more: &str) {
+        match self.find(key) {
+            Some(i) => self.blocks[i].append(&clean(more)),
+            None => self.push(kind, key, more),
+        }
+    }
+
+    /// Set a block's whole and final text, creating it if needed.
+    pub fn replace(&mut self, kind: Kind, key: &str, text: &str) {
+        let i = match self.find(key) {
+            Some(i) => i,
+            None => {
+                self.push(kind, key, "");
+                self.blocks.len() - 1
+            }
+        };
+        self.settle_text(i, text);
+    }
+
+    fn settle_text(&mut self, i: usize, text: &str) {
+        let text = clean(text.trim_end());
+        let width = self.width;
+        let open = self.open;
+        let b = &mut self.blocks[i];
+        if b.text != text || !b.whole {
+            b.text = text;
+            b.whole = true;
+            b.lay(width, open);
+        }
+    }
+
+    /// Set a tool's card, creating it if needed. A nameless one keeps its old name.
+    pub fn tool(&mut self, key: &str, card: Card) {
+        match self.find(key) {
+            Some(i) => {
+                let width = self.width;
+                let open = self.open;
+                let b = &mut self.blocks[i];
+                let mut card = card;
+                if card.name.is_empty() {
+                    if let Some(old) = &b.card {
+                        card.name = old.name.clone();
+                    }
+                }
+                b.card = Some(card);
+                b.lay(width, open);
+            }
+            None => {
+                let at = self.blocks.len();
+                self.insert(at, Kind::Tool, key, "", Some(card), State::Running);
+            }
+        }
+    }
+
+    pub fn tool_done(&mut self, key: &str, ok: bool, output: &str) {
+        if self.find(key).is_none() {
+            self.tool(key, Card::new("tool", ""));
+        }
+        if let Some(i) = self.find(key) {
+            let width = self.width;
+            let open = self.open;
+            let b = &mut self.blocks[i];
+            if let Some(card) = &mut b.card {
+                card.output(output);
+            }
+            b.state = if ok { State::Done } else { State::Failed };
+            b.lay(width, open);
+        }
+    }
+
+    /// Give a prompt the id that the server chose, so history can find it.
+    pub fn name_prompt(&mut self, text: &str, key: &str) {
+        let text = clean(text);
+        for b in self.blocks.iter_mut().rev() {
+            if b.kind == Kind::User && b.key.is_empty() && b.text == text {
+                b.key = key.to_string();
+                return;
+            }
+        }
+    }
+
+    /// Show or clip long cards.
+    pub fn toggle_open(&mut self) {
+        self.open = !self.open;
+        let width = self.width;
+        let open = self.open;
+        for b in self.blocks.iter_mut() {
+            if b.kind == Kind::Tool {
+                b.lay(width, open);
+            }
+        }
+    }
+
+    /// Bring in history from the server. Blocks that are already here are updated in
+    /// place and missing ones go in where they belong, so nothing shows twice.
+    pub fn merge(&mut self, entries: Vec<Entry>) {
+        let empty = self.blocks.is_empty();
+        let mut at = 0; // just after the last block that history accounted for
+        for e in entries {
+            let found = if empty { None } else { self.known(&e, at) };
+            let i = match found {
+                Some(i) => i,
+                None => {
+                    self.insert(at, e.kind, &e.key, "", None, e.state);
+                    at
+                }
+            };
+            if i >= at {
+                at = i + 1;
+            }
+            self.blocks[i].key = e.key;
+            if let Some(card) = e.card {
+                // A result that arrived while history was loading is newer.
+                if found.is_none() || self.blocks[i].state == State::Running {
+                    let width = self.width;
+                    let open = self.open;
+                    let b = &mut self.blocks[i];
+                    b.card = Some(card);
+                    b.state = e.state;
+                    b.lay(width, open);
+                }
+            } else {
+                // Text that streamed in while history was loading is longer.
+                let text = clean(e.text.trim_end());
+                let b = &self.blocks[i];
+                if !(b.text.len() > text.len() && b.text.starts_with(text.as_str())) {
+                    self.settle_text(i, &e.text);
+                }
+            }
+        }
+    }
+
+    /// The block for a piece of history. Prompts and notices that were added here
+    /// have no id yet, so those match by their text.
+    fn known(&self, e: &Entry, at: usize) -> Option<usize> {
+        if let Some(i) = self.find(&e.key) {
+            return Some(i);
+        }
+        if e.card.is_some() || e.kind == Kind::Reply || e.kind == Kind::Thinking {
+            return None;
+        }
+        let text = clean(e.text.trim_end());
+        let mut i = at;
+        while i < self.blocks.len() {
+            let b = &self.blocks[i];
+            if b.key.is_empty() && b.kind == e.kind && b.text.trim_end() == text {
+                return Some(i);
+            }
+            i += 1;
+        }
+        None
+    }
+
+    /// Tools still marked running when a turn ends will never report back.
+    pub fn stop_running(&mut self) {
+        let width = self.width;
+        let open = self.open;
+        for b in self.blocks.iter_mut() {
+            if b.kind == Kind::Tool && b.state == State::Running {
+                b.state = State::Failed;
+                b.lay(width, open);
+            }
+        }
+    }
+
+    fn total(&self) -> usize {
+        let mut n = 0;
+        for b in self.blocks.iter() {
+            n += b.height();
+        }
+        n
+    }
+
+    fn max_top(&self) -> usize {
+        let t = self.total();
+        if t > self.height { t - self.height } else { 0 }
+    }
+
+    /// Fit a new size, keeping the text at the top of the view in place.
+    pub fn resize(&mut self, cols: usize, height: usize) {
+        let width = if cols > GUTTER + 2 { cols - GUTTER - 1 } else { 1 };
+        self.height = height;
+        if width == self.width {
+            return;
+        }
+        let mut anchor = None;
+        if !self.follow {
+            let mut row = 0;
+            for (i, b) in self.blocks.iter().enumerate() {
+                if self.top < row + b.height() {
+                    let n = self.top - row;
+                    // A card has no offsets, so its own row number stands in.
+                    let at = if b.card.is_some() || n >= b.rows.len() { n } else { b.rows[n].at };
+                    anchor = Some((i, at, n >= b.rows.len()));
+                    break;
+                }
+                row += b.height();
+            }
+        }
+        self.width = width;
+        let open = self.open;
+        for b in self.blocks.iter_mut() {
+            b.lay(width, open);
+        }
+        if let Some((i, at, past)) = anchor {
+            let mut row = 0;
+            let mut k = 0;
+            while k < i {
+                row += self.blocks[k].height();
+                k += 1;
+            }
+            let b = &self.blocks[i];
+            let last = b.rows.len();
+            let mut n = 0;
+            if past {
+                n = last;
+            } else if b.card.is_some() {
+                n = if at < last { at } else { last };
+            } else {
+                while n + 1 < last && b.rows[n + 1].at <= at {
+                    n += 1;
+                }
+            }
+            self.top = row + n;
+        }
+    }
+
+    pub fn page(&self) -> usize {
+        if self.height > 3 { self.height - 2 } else { 1 }
+    }
+
+    pub fn scroll_up(&mut self, n: usize) {
+        let max = self.max_top();
+        if self.follow {
+            self.top = max;
+        }
+        if max > 0 {
+            self.follow = false;
+            self.top = if self.top > n { self.top - n } else { 0 };
+        }
+    }
+
+    pub fn scroll_down(&mut self, n: usize) {
+        if !self.follow {
+            self.top += n;
+            self.follow = self.top >= self.max_top();
+        }
+    }
+
+    pub fn to_end(&mut self) {
+        self.follow = true;
+    }
+
+    /// Lines hidden below the view, or None while following the end.
+    pub fn below(&self) -> Option<usize> {
+        if self.follow {
+            return None;
+        }
+        let max = self.max_top();
+        if max > self.top { Some(max - self.top) } else { None }
+    }
+
+    pub fn draw(&mut self, y: usize, now: i64) {
+        let max = self.max_top();
+        if self.follow || self.top >= max {
+            self.top = max;
+            self.follow = true;
+        }
+        let bottom = self.top + self.height;
+        let mut row = 0;
+        for b in self.blocks.iter() {
+            if row >= bottom {
+                break;
+            }
+            let n = b.rows.len();
+            if row + n > self.top {
+                let mut i = if self.top > row { self.top - row } else { 0 };
+                while i < n && row + i < bottom {
+                    draw_line(b, i, y + row + i - self.top, self.width, now);
+                    i += 1;
+                }
+            }
+            row += b.height();
+        }
+    }
+}
+
+fn draw_line(b: &Block, i: usize, y: usize, width: usize, now: i64) {
+    let (mark, mark_color) = match b.kind {
+        Kind::User => (">", theme::GOLD),
+        Kind::Reply => (if i == 0 { "●" } else { " " }, theme::VIOLET),
+        Kind::Thinking => ("│", theme::VIOLET),
+        Kind::Error => (if i == 0 { "!" } else { " " }, theme::RED),
+        Kind::Notice => (" ", theme::DIM),
+        Kind::Diff => (if i == 0 { "±" } else { "│" }, if i == 0 { theme::VIOLET } else { theme::RULE }),
+        Kind::Tool => {
+            if i > 0 {
+                ("│", theme::RULE)
+            } else {
+                match b.state {
+                    State::Running => (spinner(now), theme::VIOLET),
+                    State::Done => ("✓", theme::GREEN),
+                    State::Failed => ("✗", theme::RED),
+                }
+            }
+        }
+    };
+    ffi::put(1, y, mark, mark_color, theme::BG, theme::BOLD, 1);
+    b.rows[i].draw(&b.text, GUTTER, y, width);
+}
+
+pub fn spinner(now: i64) -> &'static str {
+    match (now / 120) % 4 {
+        0 => "|",
+        1 => "/",
+        2 => "-",
+        _ => "\\",
+    }
+}
+

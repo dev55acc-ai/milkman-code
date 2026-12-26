@@ -1,655 +1,81 @@
-//! Experimental MilkMan TUI in Rattle's Rust dialect.
-//! Native x86-64 Linux/WSL. Unproved build: see README.md.
+//! MilkMan terminal UI in Rattle's Rust dialect, on the OpenCode v2 server.
+//! Native x86-64 Linux and WSL. Unproved build: see README.md.
 
 #![dialect(Rust)]
 
-use std::os::linux;
+mod app;
+mod ask;
+mod ffi;
+mod highlight;
+mod input;
+mod keys;
+mod layout;
+mod markdown;
+mod mention;
+mod modal;
+mod orbit;
+mod protocol;
+mod rows;
+mod secret;
+mod subagent;
+mod table;
+mod theme;
+mod tools;
+mod viewport;
 
-const STDIN: u32 = 0;
-const STDOUT: u32 = 1;
-const TCGETS: u32 = 0x5401;
-const POLLIN: u16 = 1;
-const MARK_W: usize = 29;
-const MARK_H: usize = 6;
+use std::process::ExitCode;
 
-unsafe extern "C" {
-    fn milkman_http(
-        url: *const u8,
-        url_len: usize,
-        bearer: *const u8,
-        bearer_len: usize,
-        body: *const u8,
-        body_len: usize,
-        out: *mut u8,
-        cap: usize,
-    ) -> i64;
-    fn milkman_tty_enter() -> i32;
-    fn milkman_tty_leave();
-    fn milkman_tty_cols() -> i32;
-}
+const VERSION: &str = "0.4.0";
 
-struct Term {
-    raw: bool,
-    tty: bool,
-    cols: u16,
-}
+const HELP: &str = "milkman-rattle: MilkMan in your terminal
 
-struct App {
-    term: Term,
-    frame: u32,
-    input: String,
-    log: Vec<String>,
-    status: String,
-    running: bool,
-}
+usage: milkman-rattle [--server URL] [--password PASSWORD]
 
-fn main() -> std::process::ExitCode {
+  --server URL         use a running server instead of starting a private one
+                       (or set OPENCODE_SERVER_URL); loopback addresses only
+  --password PASSWORD  its password; OPENCODE_PASSWORD is safer, since other
+                       users can read command lines
+  --version            print the version
+  --help               print this
+
+MILKMAN_BIN chooses the milkman program that is started. Otherwise it is found
+on PATH or in ~/.local/bin.
+";
+
+fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().collect();
-    if args.iter().any(|a| a == "--help" || a == "-h") {
-        print_help();
-        return std::process::ExitCode::SUCCESS;
-    }
-    if let Some(n) = frames_arg(&args) {
-        dump_frames(n);
-        return std::process::ExitCode::SUCCESS;
-    }
-
-    let mut app = App::start();
-    if app.term.tty {
-        app.loop_tty();
-    } else {
-        app.loop_lines();
-    }
-    app.shutdown();
-    std::process::ExitCode::SUCCESS
-}
-
-fn print_help() {
-    write_str("milkman-rattle — experimental MilkMan TUI in Rattle\n");
-    write_str("  /models   /credits   /connect   /help   /quit\n");
-    write_str("  --frames N   print N animation frames and exit\n");
-}
-
-fn frames_arg(args: &[String]) -> Option<u32> {
+    let mut options = app::Options { server: env("OPENCODE_SERVER_URL"), password: env("OPENCODE_PASSWORD").unwrap_or_default() };
     let mut i = 1;
     while i < args.len() {
-        if args[i] == "--frames" {
-            if i + 1 < args.len() {
-                return args[i + 1].parse::<u32>().ok();
+        let value = args.get(i + 1).cloned();
+        match (args[i].as_str(), value) {
+            ("--help", _) | ("-h", _) => {
+                print!("{}", HELP);
+                return ExitCode::SUCCESS;
             }
-            return Some(4);
-        }
-        i += 1;
-    }
-    None
-}
-
-fn dump_frames(count: u32) {
-    let mut frame = 0;
-    while frame < count {
-        write_str(&format!("frame {}\n", frame));
-        let mark = render_mark(frame);
-        for line in mark.iter() {
-            write_str(line);
-            write_str("\n");
-        }
-        write_str("\n");
-        frame += 1;
-    }
-}
-
-impl App {
-    fn start() -> App {
-        let mut term = Term::open();
-        let mut app = App {
-            term,
-            frame: 0,
-            input: String::new(),
-            log: Vec::new(),
-            status: String::from("ready"),
-            running: true,
-        };
-        if app.term.tty {
-            app.term.enter();
-            write_str("\x1b[?1049h\x1b[?25l\x1b[48;2;0;0;0m\x1b[38;2;232;200;114m");
-        }
-        app.paint();
-        app
-    }
-
-    fn shutdown(&mut self) {
-        if self.term.tty {
-            write_str("\x1b[0m\x1b[?25h\x1b[?1049l");
-        }
-        self.term.leave();
-    }
-
-    fn loop_lines(&mut self) {
-        let mut stdin = std::io::stdin();
-        loop {
-            if !self.running {
-                break;
+            ("--version", _) | ("-V", _) => {
+                println!("milkman-rattle {}", VERSION);
+                return ExitCode::SUCCESS;
             }
-            let mut line = String::new();
-            match stdin.read_line(&mut line) {
-                Ok(0) => break,
-                Ok(_) => {
-                    let trimmed = line.trim().to_string();
-                    if trimmed.is_empty() {
-                        continue;
-                    }
-                    self.submit(&trimmed);
-                    self.paint();
-                }
-                Err(_) => break,
+            ("--server", Some(v)) => options.server = Some(v),
+            ("--password", Some(v)) => options.password = v,
+            (other, _) => {
+                eprintln!("milkman-rattle: can't use {}; try --help", other);
+                return ExitCode::from(2);
             }
         }
+        i += 2;
     }
-
-    fn loop_tty(&mut self) {
-        while self.running {
-            self.term.refresh_size();
-            self.paint();
-            match self.read_byte_timeout(50) {
-                ByteRead::Timeout => {
-                    self.frame = self.frame.wrapping_add(1);
-                }
-                ByteRead::Eof => break,
-                ByteRead::Byte(3) => break, // Ctrl-C
-                ByteRead::Byte(4) => break, // Ctrl-D
-                ByteRead::Byte(b'\r') | ByteRead::Byte(b'\n') => {
-                    let line = self.input.trim().to_string();
-                    self.input.clear();
-                    if !line.is_empty() {
-                        self.submit(&line);
-                    }
-                }
-                ByteRead::Byte(127) | ByteRead::Byte(8) => {
-                    self.input.pop();
-                }
-                ByteRead::Byte(byte) => {
-                    if byte >= 32 && byte < 127 {
-                        self.input.push(byte as char);
-                    }
-                    self.frame = self.frame.wrapping_add(1);
-                }
-            }
-        }
+    if !ffi::is_tty() || !app::run(options) {
+        eprintln!("milkman-rattle needs a terminal for input and output");
+        return ExitCode::from(2);
     }
-
-    fn read_byte_timeout(&self, millis: u32) -> ByteRead {
-        let mut pollfd = [0u8; 8];
-        pollfd[0] = 0;
-        pollfd[1] = 0;
-        pollfd[2] = 0;
-        pollfd[3] = 0;
-        pollfd[4] = (POLLIN % 256) as u8;
-        pollfd[5] = (POLLIN / 256) as u8;
-        let ready = linux::poll(&mut pollfd, 1, millis);
-        if ready <= 0 {
-            return ByteRead::Timeout;
-        }
-        let mut buf = [0u8; 1];
-        let n = linux::read(STDIN, &mut buf);
-        if n == 0 {
-            return ByteRead::Eof;
-        }
-        if n < 0 {
-            return ByteRead::Timeout;
-        }
-        ByteRead::Byte(buf[0])
-    }
-
-    fn submit(&mut self, line: &str) {
-        if line == "/quit" || line == "/exit" {
-            self.running = false;
-            return;
-        }
-        if line == "/help" {
-            self.push("slash commands: /models  /credits  /connect  /help  /quit");
-            self.status = String::from("help");
-            return;
-        }
-        if line == "/models" {
-            self.push("MilkMan Auto     milkman/auto");
-            self.push("MilkMan Code Max milkman/code-max");
-            self.push("MilkMan Fast     milkman/fast");
-            self.push("MilkMan Free     milkman/free");
-            self.push("frontier         openai/gpt-6.3-astra");
-            self.push("frontier         openai/gpt-6.2-sol");
-            self.push("frontier         anthropic/claude-opus-5");
-            self.status = String::from("models");
-            return;
-        }
-        if line == "/credits" {
-            self.show_credits();
-            return;
-        }
-        if line == "/connect" {
-            self.push("set MILKMAN_API_KEY for https://milkmaninc.com/api/v1");
-            self.push("or OPENROUTER_API_KEY for OpenRouter fallback (openai/gpt-6.3-astra)");
-            self.push("export MILKMAN_API_KEY=mm_live_...");
-            self.push("export OPENROUTER_API_KEY=sk-or-...");
-            self.status = String::from("connect");
-            return;
-        }
-        if line.starts_with('/') {
-            self.push(&format!("unknown command {line}  —  try /help"));
-            self.status = String::from("unknown");
-            return;
-        }
-        self.run_prompt(line);
-    }
-
-    fn show_credits(&mut self) {
-        if let Some(key) = env_key("MILKMAN_API_KEY") {
-            self.status = String::from("credits");
-            match http_get("https://milkmaninc.com/api/v1/me", &key) {
-                Ok(body) => {
-                    if let Some(balance) = json_number(&body, "balance")
-                        .or_else(|| json_number(&body, "credits"))
-                        .or_else(|| json_number(&body, "remaining"))
-                    {
-                        self.push(&format!("MilkMan credits  ${balance}"));
-                    } else if let Some(msg) = json_string(&body, "message") {
-                        self.push(&format!("MilkMan credits  {msg}"));
-                    } else {
-                        self.push("MilkMan key is set. Balance endpoint returned no number.");
-                    }
-                }
-                Err(err) => self.push(&format!("credits request failed: {err}")),
-            }
-            return;
-        }
-        if env_key("OPENROUTER_API_KEY").is_some() {
-            self.push("OpenRouter BYOK is active. MilkMan credits apply after MILKMAN_API_KEY is set.");
-            self.status = String::from("byok");
-            return;
-        }
-        self.push("No MilkMan key. Set MILKMAN_API_KEY, or set OPENROUTER_API_KEY to run frontier models now.");
-        self.status = String::from("unconfigured");
-    }
-
-    fn run_prompt(&mut self, prompt: &str) {
-        let milkman = env_key("MILKMAN_API_KEY");
-        let openrouter = env_key("OPENROUTER_API_KEY");
-        if milkman.is_none() && openrouter.is_none() {
-            self.push("set MILKMAN_API_KEY or OPENROUTER_API_KEY, then send the prompt again");
-            self.status = String::from("need key");
-            return;
-        }
-        self.push(&format!("you  {prompt}"));
-        self.status = String::from("calling");
-        self.paint();
-
-        let (url, key, model) = if let Some(key) = milkman {
-            (
-                "https://milkmaninc.com/api/v1/chat/completions",
-                key,
-                "milkman/auto",
-            )
-        } else {
-            (
-                "https://openrouter.ai/api/v1/chat/completions",
-                openrouter.unwrap(),
-                "openai/gpt-6.3-astra",
-            )
-        };
-        let body = chat_body(model, prompt);
-        match http_post(url, &key, &body) {
-            Ok(reply) => {
-                if let Some(text) = json_choice_content(&reply) {
-                    for line in wrap_text(&text, 72) {
-                        self.push(&format!("mm   {line}"));
-                    }
-                    self.status = String::from("reply");
-                } else if let Some(err) = json_string(&reply, "message") {
-                    self.push(&format!("error  {err}"));
-                    self.status = String::from("error");
-                } else {
-                    self.push("error  could not read the model reply");
-                    self.status = String::from("error");
-                }
-            }
-            Err(err) => {
-                self.push(&format!("error  {err}"));
-                self.status = String::from("error");
-            }
-        }
-    }
-
-    fn push(&mut self, line: &str) {
-        self.log.push(line.to_string());
-        if self.log.len() > 12 {
-            self.log.remove(0);
-        }
-    }
-
-    fn paint(&self) {
-        let mut out = String::new();
-        if self.term.tty {
-            out.push_str("\x1b[H\x1b[48;2;0;0;0m\x1b[2J");
-        }
-        out.push_str("\x1b[38;2;232;200;114m");
-        out.push_str("  MilkMan  ·  auto -> gpt-6.3-astra  ·  fallback: on  ·  rattle x86-64");
-        out.push_str("\x1b[0m\x1b[48;2;0;0;0m\n");
-        out.push_str("\x1b[38;2;168;132;255m");
-        let mark = render_mark(self.frame);
-        for line in mark.iter() {
-            out.push_str(line);
-            out.push('\n');
-        }
-        out.push_str("\x1b[38;2;196;181;253m");
-        if self.log.is_empty() {
-            out.push_str("  phosphor orbital  ·  type a prompt or /help\n");
-        } else {
-            for line in self.log.iter() {
-                out.push_str("  ");
-                out.push_str(line);
-                out.push('\n');
-            }
-        }
-        if env_key("MILKMAN_API_KEY").is_none() && env_key("OPENROUTER_API_KEY").is_none() {
-            out.push_str("\x1b[38;2;232;200;114m");
-            out.push_str("  set MILKMAN_API_KEY or OPENROUTER_API_KEY  ·  /connect\n");
-        }
-        out.push_str("\x1b[38;2;232;200;114m");
-        out.push_str("  > ");
-        out.push_str(&self.input);
-        out.push_str("\x1b[38;2;168;132;255m_\x1b[0m\n");
-        if !self.term.tty {
-            out.push_str(&format!("[{}]\n", self.status));
-        }
-        write_str(&out);
-    }
+    ExitCode::SUCCESS
 }
 
-enum ByteRead {
-    Timeout,
-    Eof,
-    Byte(u8),
-}
-
-impl Term {
-    fn open() -> Term {
-        let mut probe = [0u8; 36];
-        let tty = linux::ioctl_tcgets(STDIN, TCGETS, &mut probe) == 0;
-        let cols = unsafe { milkman_tty_cols() } as u16;
-        Term {
-            raw: false,
-            tty,
-            cols: if cols == 0 { 80 } else { cols },
-        }
-    }
-
-    fn enter(&mut self) {
-        if !self.tty {
-            return;
-        }
-        if unsafe { milkman_tty_enter() } == 1 {
-            self.raw = true;
-        }
-    }
-
-    fn leave(&mut self) {
-        if self.raw {
-            unsafe { milkman_tty_leave() };
-            self.raw = false;
-        }
-    }
-
-    fn refresh_size(&mut self) {
-        let cols = unsafe { milkman_tty_cols() } as u16;
-        if cols > 0 {
-            self.cols = cols;
-        }
-    }
-}
-
-fn render_mark(frame: u32) -> [String; MARK_H] {
-    let mut cells = [[' '; MARK_W]; MARK_H];
-    // Sparse ellipse ring, rotated every frame so the orbit reads as motion.
-    let mut spoke = 0;
-    while spoke < 16 {
-        let step = (spoke + frame) % 16;
-        let glyph = if spoke % 4 == 0 {
-            '*'
-        } else if spoke % 2 == 0 {
-            ':'
-        } else {
-            '.'
-        };
-        plot_ellipse(&mut cells, step, 12, 2, glyph);
-        spoke += 1;
-    }
-    // Three brighter bodies on the same ring, plus a counter-orbiting inner pair.
-    plot_ellipse(&mut cells, frame % 16, 12, 2, 'o');
-    plot_ellipse(&mut cells, (frame + 5) % 16, 12, 2, '+');
-    plot_ellipse(&mut cells, (frame + 10) % 16, 12, 2, '*');
-    plot_ellipse(&mut cells, (16 - (frame % 16)) % 16, 6, 1, ':');
-    plot_ellipse(&mut cells, (20 - (frame % 16)) % 16, 6, 1, '.');
-    // Traveling phosphor wave on the last line.
-    let mut x = 0;
-    while x < MARK_W {
-        let phase = ((x as u32) + frame) % 8;
-        let glyph = if phase == 0 {
-            '*'
-        } else if phase == 2 {
-            ':'
-        } else if phase == 4 {
-            '.'
-        } else {
-            ' '
-        };
-        if glyph != ' ' {
-            cells[5][x] = glyph;
-        }
-        x += 1;
-    }
-
-    let mut lines: [String; MARK_H] = Default::default();
-    let mut y = 0;
-    while y < MARK_H {
-        let mut line = String::from("  ");
-        let mut x = 0;
-        while x < MARK_W {
-            line.push(cells[y][x]);
-            x += 1;
-        }
-        lines[y] = line;
-        y += 1;
-    }
-    lines
-}
-
-fn plot_ellipse(cells: &mut [[char; MARK_W]; MARK_H], step: u32, rx: i32, ry: i32, glyph: char) {
-    let x = 14 + (cos16(step) * rx) / 10;
-    let y = 2 + (sin16(step) * ry) / 10;
-    put(cells, x, y, glyph);
-}
-
-fn put(cells: &mut [[char; MARK_W]; MARK_H], x: i32, y: i32, glyph: char) {
-    if x < 0 || y < 0 {
-        return;
-    }
-    let xu = x as usize;
-    let yu = y as usize;
-    if yu < MARK_H && xu < MARK_W {
-        cells[yu][xu] = glyph;
-    }
-}
-
-fn sin16(step: u32) -> i32 {
-    const TABLE: [i32; 16] = [0, 4, 7, 9, 10, 9, 7, 4, 0, -4, -7, -9, -10, -9, -7, -4];
-    TABLE[(step % 16) as usize]
-}
-
-fn cos16(step: u32) -> i32 {
-    sin16(step + 4)
-}
-
-fn env_key(name: &str) -> Option<String> {
+fn env(name: &str) -> Option<String> {
     match std::env::var(name) {
-        Ok(value) if !value.is_empty() => Some(value),
+        Ok(v) if !v.is_empty() => Some(v),
         _ => None,
-    }
-}
-
-fn chat_body(model: &str, prompt: &str) -> String {
-    format!(
-        "{{\"model\":\"{}\",\"messages\":[{{\"role\":\"user\",\"content\":\"{}\"}}]}}",
-        json_escape(model),
-        json_escape(prompt)
-    )
-}
-
-fn json_escape(text: &str) -> String {
-    let mut out = String::new();
-    for ch in text.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            _ => out.push(ch),
-        }
-    }
-    out
-}
-
-fn http_get(url: &str, bearer: &str) -> Result<String, String> {
-    http_call(url, bearer, "")
-}
-
-fn http_post(url: &str, bearer: &str, body: &str) -> Result<String, String> {
-    http_call(url, bearer, body)
-}
-
-fn http_call(url: &str, bearer: &str, body: &str) -> Result<String, String> {
-    let mut out = vec![0u8; 64 * 1024];
-    let n = unsafe {
-        milkman_http(
-            url.as_ptr(),
-            url.len(),
-            bearer.as_ptr(),
-            bearer.len(),
-            body.as_ptr(),
-            body.len(),
-            out.as_mut_ptr(),
-            out.len(),
-        )
-    };
-    if n < 0 {
-        return Err(format!("curl helper failed ({n})"));
-    }
-    let n = n as usize;
-    match String::from_utf8(out[..n].to_vec()) {
-        Ok(text) => Ok(text),
-        Err(_) => Err(String::from("reply was not UTF-8")),
-    }
-}
-
-fn json_choice_content(body: &str) -> Option<String> {
-    // Prefer the assistant message content field.
-    if let Some(idx) = body.find("\"content\"") {
-        return json_string_at(body, idx + 9);
-    }
-    None
-}
-
-fn json_string(body: &str, key: &str) -> Option<String> {
-    let needle = format!("\"{key}\"");
-    let idx = body.find(&needle)?;
-    json_string_at(body, idx + needle.len())
-}
-
-fn json_string_at(body: &str, mut i: usize) -> Option<String> {
-    let bytes = body.as_bytes();
-    while i < bytes.len() && (bytes[i] == b' ' || bytes[i] == b':' || bytes[i] == b'\n') {
-        i += 1;
-    }
-    if i >= bytes.len() || bytes[i] != b'"' {
-        return None;
-    }
-    i += 1;
-    let mut out = String::new();
-    while i < bytes.len() {
-        let b = bytes[i];
-        if b == b'\\' {
-            if i + 1 >= bytes.len() {
-                break;
-            }
-            let n = bytes[i + 1];
-            match n {
-                b'n' => out.push('\n'),
-                b'r' => out.push('\r'),
-                b't' => out.push('\t'),
-                b'"' => out.push('"'),
-                b'\\' => out.push('\\'),
-                _ => out.push(n as char),
-            }
-            i += 2;
-            continue;
-        }
-        if b == b'"' {
-            return Some(out);
-        }
-        out.push(b as char);
-        i += 1;
-    }
-    None
-}
-
-fn json_number(body: &str, key: &str) -> Option<String> {
-    let needle = format!("\"{key}\"");
-    let idx = body.find(&needle)?;
-    let bytes = body.as_bytes();
-    let mut i = idx + needle.len();
-    while i < bytes.len() && (bytes[i] == b' ' || bytes[i] == b':' || bytes[i] == b'\n') {
-        i += 1;
-    }
-    let start = i;
-    if i < bytes.len() && (bytes[i] == b'-' || bytes[i].is_ascii_digit()) {
-        i += 1;
-        while i < bytes.len() && (bytes[i].is_ascii_digit() || bytes[i] == b'.') {
-            i += 1;
-        }
-        return Some(body[start..i].to_string());
-    }
-    None
-}
-
-fn wrap_text(text: &str, width: usize) -> Vec<String> {
-    let mut lines = Vec::new();
-    for raw in text.split('\n') {
-        if raw.len() <= width {
-            lines.push(raw.to_string());
-            continue;
-        }
-        let mut rest = raw;
-        while rest.len() > width {
-            lines.push(rest[..width].to_string());
-            rest = &rest[width..];
-        }
-        if !rest.is_empty() {
-            lines.push(rest.to_string());
-        }
-    }
-    if lines.is_empty() {
-        lines.push(String::new());
-    }
-    lines
-}
-
-fn write_str(text: &str) {
-    let bytes = text.as_bytes();
-    let mut off = 0;
-    while off < bytes.len() {
-        let n = linux::write(STDOUT, &bytes[off..]);
-        if n <= 0 {
-            break;
-        }
-        off += n as usize;
     }
 }

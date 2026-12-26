@@ -1,0 +1,347 @@
+//! Multi-line prompt composer. The cursor is a byte offset that always sits on a
+//! character boundary and never between a letter and its combining marks.
+
+use crate::ffi;
+
+pub struct Command {
+    pub name: &'static str,
+    pub about: &'static str,
+}
+
+pub const COMMANDS: [Command; 14] = [
+    Command { name: "/models", about: "choose a model, or switch to one by id" },
+    Command { name: "/sessions", about: "open an earlier session from this folder" },
+    Command { name: "/agent", about: "choose an agent, such as build or plan" },
+    Command { name: "/swarm", about: "the subagents at work, and their transcripts" },
+    Command { name: "/new", about: "start a fresh session" },
+    Command { name: "/diff", about: "what the last turn changed" },
+    Command { name: "/credits", about: "what this session has used, and your balance" },
+    Command { name: "/connect", about: "save a provider key, or reconnect" },
+    Command { name: "/clear", about: "clear the screen" },
+    Command { name: "/help", about: "keys and commands" },
+    Command { name: "/quit", about: "leave" },
+    Command { name: "/allow", about: "let the waiting tool run once" },
+    Command { name: "/always", about: "let it run and stop asking" },
+    Command { name: "/deny", about: "refuse the waiting tool" },
+];
+
+pub struct Composer {
+    pub text: String,
+    pub cursor: usize,
+    history: Vec<String>,
+    recall: Option<usize>,
+    draft: String,
+    tab: Option<(String, usize)>,
+}
+
+impl Composer {
+    pub fn new() -> Composer {
+        Composer {
+            text: String::new(),
+            cursor: 0,
+            history: Vec::new(),
+            recall: None,
+            draft: String::new(),
+            tab: None,
+        }
+    }
+
+    pub fn insert(&mut self, s: &str) {
+        self.text.insert_str(self.cursor, s);
+        self.cursor += s.len();
+        self.edited();
+    }
+
+    fn edited(&mut self) {
+        self.recall = None;
+        self.tab = None;
+    }
+
+    pub fn set(&mut self, s: &str) {
+        self.text = s.to_string();
+        self.cursor = self.text.len();
+        self.edited();
+    }
+
+    /// Put s in place of the text between from and the cursor.
+    pub fn replace(&mut self, from: usize, s: &str) {
+        self.text.replace_range(from..self.cursor, s);
+        self.cursor = from + s.len();
+        self.edited();
+    }
+
+    /// Drop the last text that was taken, because it held a secret.
+    pub fn forget(&mut self) {
+        self.history.pop();
+    }
+
+    /// Take the text for sending and remember it.
+    pub fn take(&mut self) -> String {
+        let text = std::mem::take(&mut self.text);
+        self.cursor = 0;
+        self.edited();
+        let same = match self.history.last() {
+            Some(last) => *last == text,
+            None => false,
+        };
+        if !same {
+            self.history.push(text.clone());
+        }
+        text
+    }
+
+    fn before(&self, from: usize) -> usize {
+        let mut at = from;
+        while at > 0 {
+            at -= 1;
+            while !self.text.is_char_boundary(at) {
+                at -= 1;
+            }
+            if self.char_at(at).map_or(1, |c| if c == '\n' { 1 } else { ffi::width(c) }) > 0 {
+                break;
+            }
+        }
+        at
+    }
+
+    fn after(&self, from: usize) -> usize {
+        let mut at = from;
+        while let Some(c) = self.char_at(at) {
+            at += c.len_utf8();
+            match self.char_at(at) {
+                Some(n) if n != '\n' && ffi::width(n) == 0 => {}
+                _ => break,
+            }
+        }
+        at
+    }
+
+    fn char_at(&self, at: usize) -> Option<char> {
+        self.text[at..].chars().next()
+    }
+
+    pub fn left(&mut self) {
+        self.cursor = self.before(self.cursor);
+    }
+
+    pub fn right(&mut self) {
+        self.cursor = self.after(self.cursor);
+    }
+
+    fn space_at(&self, at: usize) -> bool {
+        self.char_at(at).map_or(false, |c| c.is_whitespace())
+    }
+
+    fn word_start(&self) -> usize {
+        let mut at = self.cursor;
+        while at > 0 && self.space_at(self.before(at)) {
+            at = self.before(at);
+        }
+        while at > 0 && !self.space_at(self.before(at)) {
+            at = self.before(at);
+        }
+        at
+    }
+
+    pub fn word_left(&mut self) {
+        self.cursor = self.word_start();
+    }
+
+    pub fn word_right(&mut self) {
+        while self.cursor < self.text.len() && self.space_at(self.cursor) {
+            self.right();
+        }
+        while self.cursor < self.text.len() && !self.space_at(self.cursor) {
+            self.right();
+        }
+    }
+
+    fn line_start(&self) -> usize {
+        self.text[..self.cursor].rfind('\n').map_or(0, |i| i + 1)
+    }
+
+    fn line_end(&self) -> usize {
+        self.text[self.cursor..].find('\n').map_or(self.text.len(), |i| self.cursor + i)
+    }
+
+    pub fn home(&mut self) {
+        self.cursor = self.line_start();
+    }
+
+    pub fn end(&mut self) {
+        self.cursor = self.line_end();
+    }
+
+    fn cut(&mut self, from: usize, to: usize) {
+        if from < to {
+            self.text.replace_range(from..to, "");
+            self.cursor = from;
+            self.edited();
+        }
+    }
+
+    pub fn backspace(&mut self) {
+        self.cut(self.before(self.cursor), self.cursor);
+    }
+
+    pub fn delete(&mut self) {
+        self.cut(self.cursor, self.after(self.cursor));
+    }
+
+    pub fn kill_word(&mut self) {
+        self.cut(self.word_start(), self.cursor);
+    }
+
+    pub fn kill_to_start(&mut self) {
+        self.cut(self.line_start(), self.cursor);
+    }
+
+    pub fn kill_to_end(&mut self) {
+        // At a line's end, join it with the next one.
+        let end = self.line_end();
+        let to = if end == self.cursor { self.after(self.cursor) } else { end };
+        self.cut(self.cursor, to);
+    }
+
+    /// Byte ranges of the lines as drawn in width columns.
+    pub fn lines(&self, width: usize) -> Vec<(usize, usize)> {
+        let mut out = Vec::new();
+        let mut start = 0;
+        let mut w = 0;
+        for (i, c) in self.text.char_indices() {
+            if c == '\n' {
+                out.push((start, i));
+                start = i + 1;
+                w = 0;
+                continue;
+            }
+            let cw = ffi::width(c);
+            if w + cw > width && i > start {
+                out.push((start, i));
+                start = i;
+                w = 0;
+            }
+            w += cw;
+        }
+        out.push((start, self.text.len()));
+        // The cursor needs a cell of its own after a full last line.
+        if w >= width && width > 0 {
+            out.push((self.text.len(), self.text.len()));
+        }
+        out
+    }
+
+    /// Row and column of the cursor among those lines.
+    pub fn position(&self, lines: &[(usize, usize)]) -> (usize, usize) {
+        let mut row = 0;
+        let mut i = 0;
+        while i < lines.len() {
+            if lines[i].0 <= self.cursor {
+                row = i;
+            }
+            i += 1;
+        }
+        (row, ffi::text_width(&self.text[lines[row].0..self.cursor]))
+    }
+
+    fn go_to(&mut self, line: (usize, usize), col: usize) {
+        let mut w = 0;
+        let mut at = line.0;
+        while at < line.1 {
+            let next = self.after(at);
+            let cw = ffi::text_width(&self.text[at..next]);
+            if w + cw > col {
+                break;
+            }
+            w += cw;
+            at = next;
+        }
+        self.cursor = at;
+    }
+
+    /// Up a line, or back through history from the first line.
+    pub fn up(&mut self, width: usize) {
+        let lines = self.lines(width);
+        let (row, col) = self.position(&lines);
+        if row > 0 {
+            self.go_to(lines[row - 1], col);
+            return;
+        }
+        let i = match self.recall {
+            None => self.history.len(),
+            Some(i) => i,
+        };
+        if i == 0 {
+            return;
+        }
+        if self.recall.is_none() {
+            self.draft = self.text.clone();
+        }
+        let past = self.history[i - 1].clone();
+        self.set(&past);
+        self.recall = Some(i - 1);
+    }
+
+    pub fn down(&mut self, width: usize) {
+        let lines = self.lines(width);
+        let (row, col) = self.position(&lines);
+        if row + 1 < lines.len() {
+            self.go_to(lines[row + 1], col);
+            return;
+        }
+        if let Some(i) = self.recall {
+            if i + 1 < self.history.len() {
+                let next = self.history[i + 1].clone();
+                self.set(&next);
+                self.recall = Some(i + 1);
+            } else {
+                let draft = std::mem::take(&mut self.draft);
+                self.set(&draft);
+            }
+        }
+    }
+
+    /// Commands to offer: only while the text is one unfinished slash word.
+    pub fn matches(&self, asking: bool) -> Vec<usize> {
+        let stem = match &self.tab {
+            Some((s, _)) => s.as_str(),
+            None => self.text.as_str(),
+        };
+        if stem.starts_with('/') && !stem.contains(' ') && !stem.contains('\n') {
+            find(stem, asking)
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// Complete the slash word. Pressing Tab again tries the next match.
+    pub fn complete(&mut self, asking: bool) {
+        let found = self.matches(asking);
+        if found.is_empty() {
+            return;
+        }
+        let (stem, n) = match self.tab.take() {
+            Some((s, n)) => (s, (n + 1) % found.len()),
+            None => (self.text.clone(), 0),
+        };
+        self.set(COMMANDS[found[n]].name);
+        self.tab = Some((stem, n));
+    }
+
+    pub fn chosen(&self) -> Option<usize> {
+        self.tab.as_ref().map(|t| t.1)
+    }
+}
+
+/// Commands that start with stem. Permission answers show only when one is asked.
+pub fn find(stem: &str, asking: bool) -> Vec<usize> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < COMMANDS.len() {
+        if COMMANDS[i].name.starts_with(stem) && (asking || i < 11) {
+            out.push(i);
+        }
+        i += 1;
+    }
+    out
+}

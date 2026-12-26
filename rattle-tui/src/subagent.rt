@@ -1,0 +1,115 @@
+//! The main session and the subagents under it, as a tree with their live state.
+
+use crate::modal::Item;
+use crate::theme;
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum Status {
+    Running,
+    Idle,
+    Failed,
+}
+
+pub struct Agent {
+    pub id: String,
+    pub parent: String,
+    pub name: String,  // such as explore
+    pub title: String, // what it was asked to do
+    pub status: Status,
+}
+
+pub struct Swarm {
+    pub root: String,
+    pub title: String,
+    status: Status,
+    agents: Vec<Agent>,
+}
+
+const DEEPEST: usize = 8;
+
+impl Swarm {
+    pub fn new(root: &str) -> Swarm {
+        Swarm { root: root.to_string(), title: String::new(), status: Status::Idle, agents: Vec::new() }
+    }
+
+    /// Whether a session is the main one or below it.
+    pub fn has(&self, id: &str) -> bool {
+        !id.is_empty() && (id == self.root || self.agents.iter().any(|a| a.id == id))
+    }
+
+    /// Add a subagent, or update the one that is here. Returns whether it is new.
+    pub fn add(&mut self, agent: Agent) -> bool {
+        match self.agents.iter_mut().find(|a| a.id == agent.id) {
+            Some(old) => {
+                *old = agent;
+                false
+            }
+            None => {
+                self.agents.push(agent);
+                true
+            }
+        }
+    }
+
+    pub fn set(&mut self, id: &str, status: Status) {
+        if id == self.root {
+            self.status = status;
+        }
+        if let Some(a) = self.agents.iter_mut().find(|a| a.id == id) {
+            a.status = status;
+        }
+    }
+
+    pub fn rename(&mut self, id: &str, title: &str) {
+        if id == self.root {
+            self.title = title.to_string();
+        }
+        if let Some(a) = self.agents.iter_mut().find(|a| a.id == id) {
+            a.title = title.to_string();
+        }
+    }
+
+    /// Take the server's word for which sessions run.
+    pub fn sync(&mut self, active: impl Fn(&str) -> bool) {
+        let now = |id: &str, was: Status| if active(id) { Status::Running } else if was == Status::Running { Status::Idle } else { was };
+        self.status = now(&self.root, self.status);
+        for a in self.agents.iter_mut() {
+            a.status = now(&a.id, a.status);
+        }
+    }
+
+    /// Subagents at work right now.
+    pub fn running(&self) -> usize {
+        self.agents.iter().filter(|a| a.status == Status::Running).count()
+    }
+
+    /// The tree as rows of a list.
+    pub fn items(&self, current: &str) -> Vec<Item> {
+        let title = if self.title.is_empty() { "this conversation" } else { self.title.as_str() };
+        let mut out = vec![item(&self.root, String::from("main"), title, self.status, current)];
+        self.below(&self.root, "", 0, current, &mut out);
+        out
+    }
+
+    fn below(&self, parent: &str, lead: &str, depth: usize, current: &str, out: &mut Vec<Item>) {
+        let last = self.agents.iter().rposition(|a| a.parent == parent);
+        for (i, a) in self.agents.iter().enumerate() {
+            if a.parent != parent || depth == DEEPEST {
+                continue;
+            }
+            let end = Some(i) == last;
+            let name = if a.name.is_empty() { "subagent" } else { a.name.as_str() };
+            out.push(item(&a.id, format!("{}{} {}", lead, if end { "└─" } else { "├─" }, name), &a.title, a.status, current));
+            self.below(&a.id, &format!("{}{}", lead, if end { "   " } else { "│  " }), depth + 1, current, out);
+        }
+    }
+}
+
+fn item(id: &str, name: String, title: &str, status: Status, current: &str) -> Item {
+    let (detail, tone) = match status {
+        Status::Running => ("● running", theme::GREEN),
+        Status::Idle => ("○ idle", theme::DIM),
+        Status::Failed => ("✗ error", theme::RED),
+    };
+    Item { value: id.to_string(), name, about: title.replace('\n', " "), detail: detail.to_string(), tone, here: id == current }
+}

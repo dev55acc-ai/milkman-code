@@ -1,89 +1,50 @@
 #!/bin/bash
-# Smoke-test the compiled milkman-rattle binary.
+# Build milkman-rattle and check it end to end. See tests/ for the details.
+#
+#   ./smoke.sh                build, then test
+#   ./smoke.sh BINARY         test a binary that is already built
+#
+# MILKMAN_BIN is the milkman program used as the real server. It defaults to the
+# one on PATH.
 set -euo pipefail
 
 here=$(cd "$(dirname "$0")" && pwd)
-bin=${1:-$here/milkman-rattle}
-
-if [ ! -x "$bin" ]; then
-  echo "missing binary: $bin" >&2
+milkman=$(command -v "${MILKMAN_BIN:-milkman}") || {
+  echo "smoke: no milkman program; set MILKMAN_BIN" >&2
   exit 1
+}
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+
+if [ $# -gt 0 ]; then
+  bin=$1
+else
+  bin=$here/milkman-rattle
+  "$here/build.sh" "$bin" 2>&1 | tee "$tmp/build.log"
+  if grep -qi 'warning' "$tmp/build.log"; then
+    echo "FAIL  build printed warnings"
+    exit 1
+  fi
+  echo "PASS  build with no warnings"
 fi
 
-echo "== file =="
-file "$bin"
-file "$bin" | grep -q 'ELF 64-bit LSB .* x86-64' 
+file "$bin" | grep -q 'ELF 64-bit LSB .* x86-64'
+echo "PASS  x86-64 ELF, $(stat -c %s "$bin") bytes"
+ldd "$bin"
 
-echo "== --help =="
-"$bin" --help | grep -q '/models'
+cc -std=c11 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover \
+  "$here"/runtime/*.c "$here/tests/runtime_test.c" -o "$tmp/runtime_test"
+ASAN_OPTIONS=detect_leaks=0 "$tmp/runtime_test"
+echo "PASS  runtime unit tests (HTTP, SSE, JSON, base64, files, balance) with sanitizers"
 
-echo "== frames =="
-frames=$("$bin" --frames 4)
-echo "$frames" | grep -q 'frame 0'
-python3 - "$frames" << 'PY'
-import sys
-text = sys.argv[1]
-blocks = [b.strip() for b in text.split("frame ") if b.strip()]
-bodies = ["\n".join(b.splitlines()[1:]) for b in blocks]
-assert len(blocks) == 4, len(blocks)
-assert len(set(bodies)) == 4, "animation frames did not change"
-print("unique_frames", len(set(bodies)))
-PY
+"$bin" --help | grep -q -- '--server'
+echo "PASS  --help exits 0"
+"$bin" --version | grep -Eq '^milkman-rattle [0-9]+\.[0-9]+\.[0-9]+$'
+echo "PASS  --version exits 0"
+code=0
+"$bin" </dev/null >/dev/null 2>&1 || code=$?
+[ "$code" = 2 ]
+echo "PASS  without a terminal it exits 2"
 
-echo "== slash commands =="
-out=$(printf '/models\n/credits\n/connect\n/help\n/quit\n' | "$bin")
-echo "$out" | grep -q 'MilkMan Auto'
-echo "$out" | grep -q 'MilkMan Code Max'
-echo "$out" | grep -q 'MilkMan Fast'
-echo "$out" | grep -q 'MilkMan Free'
-echo "$out" | grep -q 'openai/gpt-6.3-astra'
-echo "$out" | grep -q 'No MilkMan key'
-echo "$out" | grep -q 'slash commands'
-echo "$out" | grep -q 'rattle x86-64'
-
-echo "== tty quit and ctrl-c =="
-python3 - "$bin" << 'PY'
-import os, pty, select, sys, time
-
-bin_path = sys.argv[1]
-
-def read_for(fd, seconds):
-    out = b""
-    end = time.time() + seconds
-    while time.time() < end:
-        ready, _, _ = select.select([fd], [], [], 0.05)
-        if fd in ready:
-            try:
-                chunk = os.read(fd, 4096)
-            except OSError:
-                break
-            if not chunk:
-                break
-            out += chunk
-    return out
-
-def run(keys):
-    pid, fd = pty.fork()
-    if pid == 0:
-        os.execv(bin_path, ["milkman-rattle"])
-    boot = read_for(fd, 0.3)
-    for key in keys:
-        os.write(fd, key)
-        boot += read_for(fd, 0.25)
-    boot += read_for(fd, 0.3)
-    _, status = os.waitpid(pid, 0)
-    return boot, status
-
-blob, status = run([b"/models\r", b"/credits\r", b"/quit\r"])
-assert os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0, status
-assert b"\x1b[?1049h" in blob and b"\x1b[?1049l" in blob
-assert b"MilkMan Auto" in blob
-assert b"No MilkMan key" in blob
-
-blob, status = run([b"\x03"])
-assert b"\x1b[?1049l" in blob, "Ctrl-C did not restore the alternate screen"
-assert b"\x1b[?25h" in blob, "Ctrl-C did not restore the cursor"
-print("tty_ok")
-PY
-
+PYTHONDONTWRITEBYTECODE=1 python3 "$here/tests/pty_smoke.py" "$bin" "$milkman"
 echo "smoke ok"

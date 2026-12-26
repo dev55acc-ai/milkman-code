@@ -1,0 +1,266 @@
+//! Tool calls and diffs as cards: a title with the file or command, a summary of
+//! the change, and a clipped preview that Ctrl-O opens.
+
+use crate::highlight;
+use crate::highlight::{Lang, Sides, Token};
+use crate::rows::{clean, clip, lit, wrap, Row};
+use crate::theme;
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum Look {
+    Plain,
+    Same,
+    Add,
+    Del,
+    Hunk,
+    File,
+}
+
+pub struct Line {
+    look: Look,
+    text: String,
+}
+
+pub struct Card {
+    pub name: String,
+    pub arg: String,
+    pub note: String,
+    pub plus: usize,
+    pub minus: usize,
+    body: Vec<Line>, // the change it makes
+    out: Vec<Line>,  // what it printed
+    lost: usize,     // lines past KEPT
+}
+
+const KEPT: usize = 5000; // lines of one card kept in memory
+const DIFF_SHOWN: usize = 10;
+const OUT_SHOWN: usize = 5;
+
+impl Card {
+    pub fn new(name: &str, arg: &str) -> Card {
+        Card {
+            name: clean(name),
+            arg: clean(arg),
+            note: String::new(),
+            plus: 0,
+            minus: 0,
+            body: Vec::new(),
+            out: Vec::new(),
+            lost: 0,
+        }
+    }
+
+    fn add(&mut self, look: Look, text: &str) {
+        match look {
+            Look::Add => self.plus += 1,
+            Look::Del => self.minus += 1,
+            _ => {}
+        }
+        if self.body.len() < KEPT {
+            self.body.push(Line { look, text: text.to_string() });
+        } else {
+            self.lost += 1;
+        }
+    }
+
+    pub fn output(&mut self, text: &str) {
+        self.out.clear();
+        for line in clean(text).trim_end().lines() {
+            if self.out.len() < KEPT {
+                self.out.push(Line { look: Look::Plain, text: line.to_string() });
+            } else {
+                self.lost += 1;
+            }
+        }
+    }
+
+    /// A whole new file.
+    pub fn written(&mut self, content: &str) {
+        for line in clean(content).lines() {
+            self.add(Look::Add, &format!("+{}", line));
+        }
+    }
+
+    /// One replacement, without the lines that both sides start or end with.
+    pub fn replaced(&mut self, old: &str, new: &str) {
+        let old = clean(old);
+        let new = clean(new);
+        let a: Vec<&str> = old.lines().collect();
+        let b: Vec<&str> = new.lines().collect();
+        let short = if a.len() < b.len() { a.len() } else { b.len() };
+        let mut head = 0;
+        while head < short && a[head] == b[head] {
+            head += 1;
+        }
+        let mut tail = 0;
+        while tail < short - head && a[a.len() - 1 - tail] == b[b.len() - 1 - tail] {
+            tail += 1;
+        }
+        if head > 0 {
+            self.add(Look::Same, &format!(" {}", a[head - 1]));
+        }
+        for line in a[head..a.len() - tail].iter() {
+            self.add(Look::Del, &format!("-{}", line));
+        }
+        for line in b[head..b.len() - tail].iter() {
+            self.add(Look::Add, &format!("+{}", line));
+        }
+        if tail > 0 {
+            self.add(Look::Same, &format!(" {}", a[a.len() - tail]));
+        }
+    }
+
+    /// A unified diff, or the "*** Begin Patch" format that some models write.
+    pub fn patch(&mut self, patch: &str) {
+        let patch = clean(patch);
+        let mut inside = false;
+        let mut files = 0;
+        for line in patch.lines() {
+            if line.starts_with("*** ") {
+                if let Some(i) = line.find(" File: ") {
+                    let path = &line[i + 7..];
+                    if files == 0 && self.arg.is_empty() {
+                        self.arg = path.to_string();
+                    }
+                    files += 1;
+                    self.add(Look::File, &line[4..]);
+                    inside = true;
+                }
+            } else if line.starts_with("diff --git ") {
+                inside = false;
+            } else if line.starts_with("@@") {
+                inside = true;
+                self.add(Look::Hunk, line);
+            } else if inside && line.starts_with('+') {
+                self.add(Look::Add, line);
+            } else if inside && line.starts_with('-') {
+                self.add(Look::Del, line);
+            } else if inside || line.starts_with("Binary files ") {
+                self.add(Look::Same, line);
+            }
+        }
+        if files > 1 {
+            self.note = format!("and {} more files", files - 1);
+        }
+    }
+
+    /// The card's rows. open shows everything instead of a preview.
+    pub fn layout(&self, failed: bool, open: bool, width: usize) -> Vec<Row> {
+        let mut rows = Vec::new();
+        self.title(width, &mut rows);
+        section(&self.body, highlight::lang_of(if self.arg.is_empty() { &self.name } else { &self.arg }), open, DIFF_SHOWN, width, &mut rows);
+        // An edit's own message only repeats the title, unless it failed.
+        if self.body.is_empty() || failed {
+            section(&self.out, Lang::None, open, OUT_SHOWN, width, &mut rows);
+        }
+        if open && self.lost > 0 {
+            rows.push(Row::of(vec![lit(&format!("… {} more lines not kept", self.lost), theme::DIM, theme::PLAIN)], theme::BG));
+        }
+        rows
+    }
+
+    fn title(&self, width: usize, rows: &mut Vec<Row>) {
+        let text = if self.arg.is_empty() { self.name.clone() } else { format!("{}  {}", self.name, self.arg) };
+        let mut lines = Vec::new();
+        wrap(&text, 0, width, &mut lines);
+        let mut used = 0;
+        for (i, (from, to)) in lines.iter().enumerate() {
+            let (from, to) = (*from, *to);
+            let cut = if i == 0 && self.name.len() < to { self.name.len() } else { from };
+            let mut spans = Vec::new();
+            if cut > from {
+                spans.push(lit(&text[from..cut], theme::GOLD, theme::BOLD));
+            }
+            if to > cut {
+                spans.push(lit(&text[cut..to], if self.arg.is_empty() { theme::GOLD } else { theme::TEXT }, theme::PLAIN));
+            }
+            used = crate::ffi::text_width(&text[from..to]);
+            rows.push(Row::of(spans, theme::BG));
+        }
+        let mut tail = Vec::new();
+        let mut size = 0;
+        let mut put = |text: String, color: u32| {
+            size += crate::ffi::text_width(&text);
+            tail.push(lit(&text, color, theme::PLAIN));
+        };
+        if self.plus + self.minus > 0 {
+            put(format!("  +{}", self.plus), theme::GREEN);
+            put(format!(" -{}", self.minus), theme::RED);
+        }
+        if !self.note.is_empty() {
+            put(format!("  {}", self.note), theme::DIM);
+        }
+        if tail.is_empty() {
+            return;
+        }
+        if used + size > width {
+            rows.push(Row::of(Vec::new(), theme::BG));
+        }
+        if let Some(last) = rows.last_mut() {
+            last.spans.append(&mut tail);
+        }
+    }
+}
+
+fn section(lines: &[Line], lang: Lang, open: bool, shown: usize, width: usize, rows: &mut Vec<Row>) {
+    // Hiding a single line would save nothing, since the count takes one too.
+    let n = if open || lines.len() <= shown + 1 { lines.len() } else { shown };
+    let mut lang = lang;
+    let mut sides = Sides { new: 0, old: 0 };
+    for line in lines[..n].iter() {
+        let (fg, fill) = match line.look {
+            Look::Plain => (theme::DIM, theme::BG),
+            Look::Same => (theme::DIM, theme::BG),
+            Look::Add => (theme::GREEN, theme::ADD_BG),
+            Look::Del => (theme::RED, theme::DEL_BG),
+            Look::Hunk => (theme::VIOLET, theme::BG),
+            Look::File => (theme::GOLD, theme::BG),
+        };
+        let mut colors = Vec::new();
+        if line.look == Look::File || line.look == Look::Hunk {
+            sides = Sides { new: 0, old: 0 };
+        }
+        if line.look == Look::File {
+            lang = highlight::lang_of(&line.text);
+        }
+        match line.look {
+            Look::Same | Look::Add | Look::Del => {
+                let sign = line.text.as_bytes().first().copied().unwrap_or(b' ');
+                highlight::diff_line(&line.text, sign, fg, lang, &mut sides, &mut colors);
+            }
+            _ => colors.push(Token { to: line.text.len(), fg }),
+        }
+        if !open {
+            let shown = clip(&line.text, width);
+            let cut = if shown == line.text { shown.len() } else { shown.trim_end_matches('…').len() };
+            let mut row = colored(&line.text, 0, cut, &colors, fill);
+            if cut < shown.len() {
+                row.spans.push(lit("…", theme::DIM, theme::PLAIN));
+            }
+            rows.push(row);
+            continue;
+        }
+        let mut parts = Vec::new();
+        wrap(&line.text, 0, width, &mut parts);
+        for (from, to) in parts.iter() {
+            rows.push(colored(&line.text, *from, *to, &colors, fill));
+        }
+    }
+    if n < lines.len() {
+        let text = format!("… {} more lines  Ctrl-O shows all", lines.len() - n);
+        rows.push(Row::of(vec![lit(&clip(&text, width), theme::DIM, theme::ITALIC)], theme::BG));
+    }
+}
+
+fn colored(text: &str, from: usize, to: usize, colors: &[Token], fill: u32) -> Row {
+    let mut row = Row::of(Vec::new(), fill);
+    let mut at = from;
+    for c in colors.iter() {
+        let stop = if c.to < to { c.to } else { to };
+        if stop > at {
+            row.spans.push(lit(&text[at..stop], c.fg, theme::PLAIN));
+            at = stop;
+        }
+    }
+    row
+}

@@ -1,0 +1,40 @@
+//! MilkMan palette: gold and violet phosphor on black.
+
+pub const BG: u32 = 0x000000;
+pub const PANEL: u32 = 0x15120c;
+pub const GOLD: u32 = 0xe8c872;
+pub const VIOLET: u32 = 0xa884ff;
+pub const TEXT: u32 = 0xe9e4d6;
+pub const DIM: u32 = 0x8a8371;
+pub const RULE: u32 = 0x3a3426;
+pub const RED: u32 = 0xff6b6b;
+pub const GREEN: u32 = 0x7fd88f;
+
+pub const LILAC: u32 = 0xc9b3ff; // inline code
+pub const PILL: u32 = 0x241d38;
+pub const CODE: u32 = 0xd8d2c2;
+pub const CODE_BG: u32 = 0x12101a;
+pub const BRIGHT: u32 = 0xfffaf0; // bold text
+pub const ADD_BG: u32 = 0x0c2113;
+pub const DEL_BG: u32 = 0x2b1013;
+pub const PICK: u32 = 0x35294f; // the chosen row in a list
+pub const INK: u32 = 0x120e04; // text on gold
+
+// Code. Keywords are VIOLET and numbers GOLD.
+pub const IDENT: u32 = 0xf4f4f5;
+pub const STRING: u32 = 0x6ee7b7;
+pub const COMMENT: u32 = 0x7c8798;
+pub const TYPE: u32 = 0x7dd3fc;
+pub const FRAME: u32 = 0x8a7a4a; // table borders
+
+pub const PLAIN: i32 = 0;
+pub const BOLD: i32 = 1;
+pub const ITALIC: i32 = 2;
+
+/// A color at level/max brightness, for phosphor decay.
+pub fn fade(color: u32, level: u32, max: u32) -> u32 {
+    let r = (color >> 16 & 255) * level / max;
+    let g = (color >> 8 & 255) * level / max;
+    let b = (color & 255) * level / max;
+    r << 16 | g << 8 | b
+}

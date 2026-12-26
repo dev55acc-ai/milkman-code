@@ -7,3 +7,4 @@ milkman-rattle
 *.rtg
 *.rti
 *.rtc
+__pycache__/

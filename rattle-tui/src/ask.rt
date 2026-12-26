@@ -1,0 +1,475 @@
+//! Questions that stop the work until they are answered: permission requests and
+//! forms. Both show as a card above the composer.
+
+use crate::ffi;
+use crate::input::Composer;
+use crate::keys::Key;
+use crate::protocol::quote;
+use crate::rows::{clean, lit, wrap, Row};
+use crate::theme;
+
+pub struct Ask {
+    pub id: String,
+    pub session: String,
+    pub action: String,
+    pub resources: Vec<String>,
+    pub save: Vec<String>, // what "always" would cover
+}
+
+impl Ask {
+    /// free says that the composer is empty, so the hotkeys work.
+    pub fn rows(&self, more: usize, free: bool, width: usize) -> Vec<Row> {
+        let mut rows = Vec::new();
+        let first = match self.resources.first() {
+            Some(r) => clean(r).replace('\n', " "),
+            None => String::from("(nothing named)"),
+        };
+        banner(&format!("MilkMan wants to use {}: {}", clean(&self.action), first), width, &mut rows);
+        for r in self.resources.iter().skip(1) {
+            put(&format!("  {}", clean(r)), theme::TEXT, theme::PLAIN, width, &mut rows);
+        }
+        if !self.save.is_empty() {
+            put(&format!("Always covers: {}", clean(&self.save.join(", "))), theme::DIM, theme::PLAIN, width, &mut rows);
+        }
+        if more > 0 {
+            put(&format!("{} more waiting after this one", more), theme::DIM, theme::PLAIN, width, &mut rows);
+        }
+        let (long, short) = if free {
+            ("[1/a] Allow once   [2/A] Always allow   [3/d] Reject", "[1] once [2] always [3] reject")
+        } else {
+            ("Clear your draft to use the keys: [1/a] Allow once  [2/A] Always allow  [3/d] Reject", "Clear your draft, then 1, 2 or 3")
+        };
+        rows.push(keys(long, short, width));
+        rows
+    }
+}
+
+/// The keys take exactly one row, so that fit() can always keep them.
+fn keys(long: &str, short: &str, width: usize) -> Row {
+    let text = if ffi::text_width(long) <= width { long } else { short };
+    Row::of(vec![lit(text, theme::GOLD, theme::BOLD)], theme::PANEL)
+}
+
+/// Black on gold, so it can't be missed.
+fn banner(text: &str, width: usize, rows: &mut Vec<Row>) {
+    let mut parts = Vec::new();
+    wrap(text, 0, width, &mut parts);
+    for (from, to) in parts.iter() {
+        rows.push(Row::of(vec![lit(&text[*from..*to], theme::INK, theme::BOLD)], theme::GOLD));
+    }
+}
+
+fn put(text: &str, color: u32, attrs: i32, width: usize, rows: &mut Vec<Row>) {
+    let mut parts = Vec::new();
+    wrap(text, 0, width, &mut parts);
+    for (from, to) in parts.iter() {
+        rows.push(Row::of(vec![lit(&text[*from..*to], color, attrs)], theme::PANEL));
+    }
+}
+
+/// Fit a card into a height. The last row holds the keys, so it always stays, and
+/// the row at focus stays too.
+pub fn fit(rows: Vec<Row>, focus: usize, height: usize) -> Vec<Row> {
+    if rows.len() <= height || height == 0 {
+        return rows;
+    }
+    if height < 3 {
+        return rows[rows.len() - height..].to_vec();
+    }
+    let body = rows.len() - 1;
+    let room = height - 2;
+    let from = if focus >= room { focus + 1 - room } else { 0 };
+    let mut out = rows[from..from + room].to_vec();
+    let hidden = body - room;
+    out.push(Row::of(vec![lit(&format!("… {} more lines, in a taller window", hidden), theme::DIM, theme::ITALIC)], theme::PANEL));
+    out.push(rows[body].clone());
+    out
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum Type {
+    Text,
+    Number,
+    Integer,
+    YesNo,
+    Many,
+    Link,
+}
+
+pub struct Choice {
+    pub value: String,
+    pub label: String,
+    pub about: String,
+}
+
+pub struct When {
+    pub key: String,
+    pub equal: bool,
+    pub value: String,
+}
+
+pub struct Field {
+    pub key: String,
+    pub kind: Type,
+    pub title: String,
+    pub about: String,
+    pub required: bool,
+    pub hidden: bool, // answered with its preset
+    pub custom: bool, // choices, but other text is allowed too
+    pub choices: Vec<Choice>,
+    pub when: Vec<When>,
+    pub preset: Vec<String>,
+}
+
+struct Answer {
+    key: String,
+    values: Vec<String>,
+    json: String,
+}
+
+pub enum Act {
+    Stay,
+    Send(String),
+    Cancel,
+}
+
+pub struct Form {
+    pub id: String,
+    pub session: String,
+    pub title: String,
+    fields: Vec<Field>,
+    answers: Vec<Answer>,
+    at: usize,
+    pick: usize,
+    on: Vec<bool>,
+    input: Composer,
+    problem: String,
+    sent: bool,
+}
+
+impl Form {
+    pub fn new(id: String, session: String, title: String, fields: Vec<Field>) -> Form {
+        let mut form = Form {
+            id,
+            session,
+            title,
+            fields,
+            answers: Vec::new(),
+            at: 0,
+            pick: 0,
+            on: Vec::new(),
+            input: Composer::new(),
+            problem: String::new(),
+            sent: false,
+        };
+        form.enter();
+        form
+    }
+
+    /// Start again from the first question, after the server refused an answer.
+    pub fn refused(&mut self, why: &str) {
+        self.answers.clear();
+        self.at = 0;
+        self.sent = false;
+        self.enter();
+        self.problem = why.to_string();
+    }
+
+    /// Set up the question at self.at, passing over those whose conditions fail.
+    fn enter(&mut self) {
+        while self.at < self.fields.len() {
+            let f = &self.fields[self.at];
+            if self.active(f) {
+                if !f.hidden {
+                    break;
+                }
+                let values = f.preset.clone();
+                let json = to_json(f.kind, &values);
+                let key = f.key.clone();
+                self.answers.push(Answer { key, values, json });
+            }
+            self.at += 1;
+        }
+        self.pick = 0;
+        self.problem.clear();
+        self.on.clear();
+        self.input.set("");
+        if self.at >= self.fields.len() {
+            return;
+        }
+        let f = &self.fields[self.at];
+        let mut other = String::new();
+        for c in f.choices.iter() {
+            self.on.push(f.preset.contains(&c.value));
+        }
+        for v in f.preset.iter() {
+            match f.choices.iter().position(|c| c.value == *v) {
+                Some(i) => self.pick = i,
+                None => other = v.clone(),
+            }
+        }
+        if !other.is_empty() && (f.custom || f.choices.is_empty()) {
+            self.pick = f.choices.len();
+            self.input.set(&other);
+        }
+    }
+
+    fn active(&self, f: &Field) -> bool {
+        f.when.iter().all(|w| match self.answers.iter().find(|a| a.key == w.key) {
+            Some(a) => a.values.contains(&w.value) == w.equal,
+            None => false,
+        })
+    }
+
+    /// Whether typed text goes into the answer's own line.
+    fn typing(&self) -> bool {
+        match self.fields.get(self.at) {
+            Some(f) => self.pick >= f.choices.len(),
+            None => false,
+        }
+    }
+
+    pub fn key(&mut self, key: Key) -> Act {
+        if let Key::Esc = key {
+            return Act::Cancel;
+        }
+        if self.sent {
+            return Act::Stay;
+        }
+        if self.at >= self.fields.len() {
+            return self.send(); // every question had an answer already
+        }
+        let f = &self.fields[self.at];
+        let choices = f.choices.len();
+        let custom = f.custom;
+        let many = f.kind == Type::Many;
+        let last = if custom || choices == 0 { choices } else { choices - 1 };
+        match key {
+            Key::Enter => return self.enter_key(),
+            Key::Up => {
+                if self.pick > 0 {
+                    self.pick -= 1;
+                }
+            }
+            Key::Down | Key::Tab => {
+                if self.pick < last {
+                    self.pick += 1;
+                }
+            }
+            Key::Char(c) if !self.typing() => {
+                let n = c.to_digit(10).unwrap_or(0) as usize;
+                if c == ' ' && many {
+                    self.on[self.pick] = !self.on[self.pick];
+                } else if n > 0 && n <= choices {
+                    self.pick = n - 1;
+                    if many {
+                        self.on[self.pick] = !self.on[self.pick];
+                    } else {
+                        return self.enter_key();
+                    }
+                } else if custom {
+                    self.pick = choices;
+                    if !(n == choices + 1) {
+                        self.type_char(c);
+                    }
+                }
+            }
+            Key::Char(c) => self.type_char(c),
+            Key::Paste(text) => {
+                if custom || choices == 0 {
+                    self.pick = choices;
+                    self.input.insert(&text.replace('\n', " "));
+                }
+            }
+            Key::Backspace => self.input.backspace(),
+            Key::Delete => self.input.delete(),
+            Key::Left => self.input.left(),
+            Key::Right => self.input.right(),
+            Key::WordLeft => self.input.word_left(),
+            Key::WordRight => self.input.word_right(),
+            Key::Home => self.input.home(),
+            Key::End => self.input.end(),
+            Key::KillWord => self.input.kill_word(),
+            Key::KillToStart => self.input.kill_to_start(),
+            Key::KillToEnd => self.input.kill_to_end(),
+            _ => {}
+        }
+        Act::Stay
+    }
+
+    fn type_char(&mut self, c: char) {
+        let mut b = [0u8; 4];
+        self.input.insert(c.encode_utf8(&mut b));
+    }
+
+    /// Take the answer to this question. After the last one, the reply is ready.
+    fn enter_key(&mut self) -> Act {
+        let f = &self.fields[self.at];
+        let typed = self.input.text.trim().to_string();
+        let mut values = Vec::new();
+        match f.kind {
+            Type::Many => {
+                for (i, c) in f.choices.iter().enumerate() {
+                    if self.on[i] {
+                        values.push(c.value.clone());
+                    }
+                }
+                if !typed.is_empty() {
+                    values.push(typed);
+                }
+            }
+            Type::YesNo | Type::Link => {
+                values.push(f.choices[self.pick].value.clone());
+            }
+            Type::Number | Type::Integer => {
+                if !typed.is_empty() {
+                    if !number(&typed, f.kind == Type::Integer) {
+                        let what = if f.kind == Type::Integer { "a whole number" } else { "a number" };
+                        self.problem = format!("That needs {}.", what);
+                        return Act::Stay;
+                    }
+                    values.push(typed);
+                }
+            }
+            Type::Text => {
+                let v = if self.pick < f.choices.len() { f.choices[self.pick].value.clone() } else { typed };
+                if !v.is_empty() {
+                    values.push(v);
+                }
+            }
+        }
+        if values.is_empty() && f.required {
+            self.problem = String::from("This one needs an answer.");
+            return Act::Stay;
+        }
+        if !values.is_empty() {
+            let key = f.key.clone();
+            let json = to_json(f.kind, &values);
+            self.answers.push(Answer { key, values, json });
+        }
+        self.at += 1;
+        self.enter();
+        if self.at < self.fields.len() {
+            return Act::Stay;
+        }
+        self.send()
+    }
+
+    fn send(&mut self) -> Act {
+        self.sent = true;
+        let parts: Vec<String> = self.answers.iter().map(|a| format!("{}:{}", quote(&a.key), a.json)).collect();
+        Act::Send(format!("{{\"answer\":{{{}}}}}", parts.join(",")))
+    }
+
+    /// The answers in words, for the transcript.
+    pub fn summary(&self) -> String {
+        let mut out = String::from("Your answers");
+        for a in self.answers.iter() {
+            let title = match self.fields.iter().find(|f| f.key == a.key) {
+                Some(f) if !f.title.is_empty() => f.title.clone(),
+                _ => a.key.clone(),
+            };
+            out.push_str(&format!("\n  {}: {}", title, a.values.join(", ")));
+        }
+        out
+    }
+
+    /// The card, the row that must stay visible, and the cursor when typing.
+    pub fn rows(&self, width: usize) -> (Vec<Row>, usize, Option<usize>) {
+        let mut rows = Vec::new();
+        let f = match self.fields.get(self.at) {
+            Some(f) if !self.sent => f,
+            _ => {
+                banner(&self.title, width, &mut rows);
+                put("Sending your answer…", theme::DIM, theme::PLAIN, width, &mut rows);
+                return (rows, 0, None);
+            }
+        };
+        let title = if f.title.is_empty() { self.title.clone() } else { format!("{}: {}", self.title, f.title) };
+        let step = if self.fields.len() > 1 { format!("  ({} of {})", self.at + 1, self.fields.len()) } else { String::new() };
+        banner(&format!("{}{}", clean(&title), step), width, &mut rows);
+        if !f.about.is_empty() {
+            put(&clean(&f.about), theme::TEXT, theme::PLAIN, width, &mut rows);
+        }
+        let mut focus = 0;
+        for (i, c) in f.choices.iter().enumerate() {
+            let on = self.pick == i;
+            let mark = if f.kind != Type::Many { "" } else if self.on[i] { "[x] " } else { "[ ] " };
+            let about = if c.about.is_empty() { String::new() } else { format!("  {}", clean(&c.about)) };
+            let mut row = Row::of(Vec::new(), if on { theme::PICK } else { theme::PANEL });
+            row.spans.push(lit(if on { "> " } else { "  " }, theme::GOLD, theme::BOLD));
+            row.spans.push(lit(&format!("{}. {}{}", i + 1, mark, clean(&c.label)), if on { theme::GOLD } else { theme::TEXT }, theme::PLAIN));
+            row.spans.push(lit(&format!("{} ", about), theme::DIM, theme::PLAIN));
+            if on {
+                focus = rows.len();
+            }
+            rows.push(row);
+        }
+        let mut cursor = None;
+        if f.custom || f.choices.is_empty() {
+            let on = self.typing();
+            let label = if f.choices.is_empty() { String::new() } else { format!("{}. ", f.choices.len() + 1) };
+            let mut row = Row::of(Vec::new(), if on { theme::PICK } else { theme::PANEL });
+            row.spans.push(lit(if on { "> " } else { "  " }, theme::GOLD, theme::BOLD));
+            if !label.is_empty() {
+                row.spans.push(lit(&label, theme::TEXT, theme::PLAIN));
+            }
+            // A long answer scrolls, so its end stays in view.
+            let before = 2 + ffi::text_width(&label);
+            let room = if width > before + 2 { width - before - 1 } else { 1 };
+            let mut from = 0;
+            while ffi::text_width(&self.input.text[from..self.input.cursor]) >= room {
+                from += self.input.text[from..].chars().next().map_or(1, |c| c.len_utf8());
+            }
+            if self.input.text.is_empty() {
+                let hint = if f.choices.is_empty() { "Type your answer" } else { "Something else: type it" };
+                row.spans.push(lit(hint, theme::DIM, theme::ITALIC));
+            } else {
+                row.spans.push(lit(&self.input.text[from..], theme::TEXT, theme::PLAIN));
+            }
+            if on {
+                focus = rows.len();
+                cursor = Some(before + ffi::text_width(&self.input.text[from..self.input.cursor]));
+            }
+            rows.push(row);
+        }
+        if !self.problem.is_empty() {
+            put(&clean(&self.problem), theme::RED, theme::BOLD, width, &mut rows);
+        }
+        let mark = if f.kind == Type::Many { "Space marks  " } else { "" };
+        let skip = if f.required { "" } else { "  Empty skips it" };
+        rows.push(keys(&format!("{}Enter answers{}  Esc dismisses", mark, skip), "Enter answers  Esc dismisses", width));
+        (rows, focus, cursor)
+    }
+}
+
+fn to_json(kind: Type, values: &[String]) -> String {
+    match kind {
+        Type::Many => {
+            let quoted: Vec<String> = values.iter().map(|v| quote(v)).collect();
+            format!("[{}]", quoted.join(","))
+        }
+        Type::Text => quote(&values[0]),
+        _ => values[0].clone(),
+    }
+}
+
+/// Whether text is a JSON number, since it goes into the reply as it is.
+fn number(text: &str, whole: bool) -> bool {
+    let t = text.as_bytes();
+    let mut i = if t[0] == b'-' { 1 } else { 0 };
+    let from = i;
+    while i < t.len() && t[i].is_ascii_digit() {
+        i += 1;
+    }
+    if i == from || t[from] == b'0' && i > from + 1 {
+        return false;
+    }
+    if i == t.len() {
+        return true;
+    }
+    if whole || t[i] != b'.' || i + 1 == t.len() {
+        return false;
+    }
+    t[i + 1..].iter().all(|c| c.is_ascii_digit())
+}
