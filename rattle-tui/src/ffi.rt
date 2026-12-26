@@ -23,7 +23,8 @@ unsafe extern "C" {
     fn rt_screen_clear(bg: u32);
     fn rt_screen_put(x: i32, y: i32, text: *const u8, len: usize, fg: u32, bg: u32, attrs: i32, max_w: i32) -> i32;
     fn rt_screen_present(cx: i32, cy: i32) -> i64;
-    fn rt_galaxy(x: i32, y: i32, scale: i32, angle: i32, left: i32, top: i32, bottom: i32);
+    fn rt_galaxy(x: i32, y: i32, scale: i32, angle: i32, dim: i32, radius: i32, top: i32, bottom: i32, right: i32);
+    fn rt_home_shade(x: i32, y: i32, w: i32, h: i32, strength: i32);
     fn rt_wordmark(x: i32, y: i32, large: i32, from_x: i32, from_y: i32, flight: i32);
     fn rt_wordmark_shade(x: i32, y: i32, large: i32, strength: i32);
     fn rt_emblem(x: i32, y: i32, n: i32, trail: i32);
@@ -142,8 +143,12 @@ pub fn present(cursor: Option<(usize, usize)>) -> i64 {
     }
 }
 
-pub fn galaxy(x: i32, y: i32, scale: i32, angle: i32, left: usize, top: usize, bottom: usize) {
-    unsafe { rt_galaxy(x, y, scale, angle, left as i32, top as i32, bottom as i32) }
+pub fn galaxy(x: i32, y: i32, scale: i32, angle: i32, dim: i32, radius: i32, top: usize, bottom: usize, right: usize) {
+    unsafe { rt_galaxy(x, y, scale, angle, dim, radius, top as i32, bottom as i32, right as i32) }
+}
+
+pub fn home_shade(x: i32, y: i32, w: usize, h: usize, strength: i32) {
+    unsafe { rt_home_shade(x, y, w as i32, h as i32, strength) }
 }
 
 pub fn wordmark(x: i32, y: i32, large: bool, from_x: i32, from_y: i32, flight: i32) {

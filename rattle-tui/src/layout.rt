@@ -64,7 +64,7 @@ pub fn draw(app: &mut App, now: i64) -> Option<(usize, usize)> {
     ffi::screen_clear(theme::BG);
     if app.scene.stage == Stage::Intro {
         if ms >= scene::INTRO_MS - 40 {
-            h.art(-1250);
+            h.art(0);
             return home(app, &h, 0, true);
         }
         h.intro(cols, app.rows, ms);
@@ -97,21 +97,21 @@ pub fn draw(app: &mut App, now: i64) -> Option<(usize, usize)> {
         w = scene::mix(h.width.min(pane) as i32, pane as i32, progress) as usize;
         y = scene::mix(home_input(app.rows, &h, r.input_h) as i32, r.input as i32, progress) as usize;
     }
-    let reveal = !entering || progress >= 530 || r.card_h > 0;
+    let reveal = !entering || progress >= scene::CHAT_REVEAL || r.card_h > 0;
     if entering && !reveal {
-        h.collapse(app.scene.angle, progress, cols, app.rows, false);
+        h.collapse(app.scene.angle, progress, app.rows, false);
     }
     if reveal {
-        header(app, cols, false);
+        header(app, cols);
         if r.rules {
             engraved(app, animated, cols, spine, focused);
             if entering {
-                h.collapse(app.scene.angle, progress, cols, app.rows, true);
+                h.collapse(app.scene.angle, progress, app.rows, true);
             }
         }
         if !only_bench {
             let height = if entering && r.card_h == 0 { r.body_h.min(y.saturating_sub(r.body + 1)) } else { r.body_h };
-            app.view.resize(pane, height);
+            app.view.resize(pane, height, pane < cols);
             app.view.draw(r.body, animated);
         }
     }
@@ -161,7 +161,7 @@ pub fn draw(app: &mut App, now: i64) -> Option<(usize, usize)> {
     if let Some(k) = &app.keybox {
         cursor = k.draw(cols, y, room);
     }
-    status(app, focused, only_bench, entering);
+    status(app, now, focused, only_bench, entering, spine < cols || only_bench);
     cursor
 }
 
@@ -176,20 +176,31 @@ fn home(app: &mut App, h: &Home, lift: usize, overlays: bool) -> Option<(usize, 
     let n = lines.len().min(MAX_INPUT_ROWS).min(rows.saturating_sub(6).max(1));
     let y = home_input(rows, h, n) + lift;
     let framed = rows >= 9 && h.width >= 7;
-    if overlays && rows > 4 {
-        header(app, h.art_left.min(cols), true);
-    }
     if rows >= 10 {
-        let folder = app.folder.rsplit('/').find(|part| !part.is_empty()).unwrap_or(".");
-        let model = if app.model.is_empty() { "model pending" } else { app.model.as_str() };
-        let agent = if app.agent.is_empty() { "default agent" } else { app.agent.as_str() };
-        let meta = format!("{}  /  {}  /  {}", folder, model, agent);
+        let (state, color) = match app.conn {
+            Conn::Live => ("● live", theme::GREEN),
+            Conn::Connecting => ("○ starting", theme::DIM),
+            Conn::Reconnecting => ("○ reconnecting", theme::DIM),
+            Conn::Offline => ("○ offline", theme::RED),
+        };
+        let path = home_path(&app.folder, &app.user_home);
+        let mut meta = format!("  ·  {}", path);
+        for part in [app.model.as_str(), app.agent.as_str()] {
+            if !part.is_empty() {
+                meta.push_str("  ·  ");
+                meta.push_str(part);
+            }
+        }
         let meta_y = y.saturating_sub(2);
-        ffi::put(h.x, meta_y, &clip(&meta, h.width), theme::LILAC, theme::BG, theme::PLAIN, h.width);
+        ffi::put(h.x, meta_y, &" ".repeat(h.width), 0, theme::BG, theme::PLAIN, h.width);
+        let n = ffi::put(h.x, meta_y, state, color, theme::BG, theme::PLAIN, h.width);
+        let room = h.width.saturating_sub(n);
+        ffi::put(h.x + n, meta_y, &clip(&meta, room), theme::DIM, theme::BG, theme::PLAIN, room);
     }
     let mut cursor = composer(app, &lines, h.x, y, h.width, n, framed, true);
     let keys_y = (y + n + if framed { 2 } else { 0 }).min(rows.saturating_sub(1));
-    if rows >= 10 && keys_y > y + n - 1 {
+    let commands = app.input.matches(false).len();
+    if rows >= 10 && keys_y > y + n - 1 && (commands == 0 || !overlays) {
         ffi::put(h.x, keys_y, "Enter send   / commands   @ files", theme::DIM, theme::BG, theme::PLAIN, h.width);
     }
     if !overlays {
@@ -203,19 +214,32 @@ fn home(app: &mut App, h: &Home, lift: usize, overlays: bool) -> Option<(usize, 
             let end = y.saturating_sub(1);
             app.mentions.draw(h.x + h.width, end, end.saturating_sub(2));
         }
-    } else if room >= 3 {
-        let n = app.input.matches(false).len().min(room);
-        menu(app, h.x, h.width, keys_y + 1 + n, room.min(n));
-    } else {
-        menu(app, h.x, h.width, y.saturating_sub(1), y.saturating_sub(3));
+    } else if keys_y > y + n {
+        let shown = commands.min(rows.saturating_sub(keys_y));
+        menu(app, h.x, cols - h.x, keys_y + shown, shown);
+    } else if commands > 0 {
+        menu(app, h.x, cols - h.x, y.saturating_sub(1), y.saturating_sub(3));
     }
     if let Some(m) = &mut app.modal {
-        cursor = m.draw(h.art_left, 1, rows.saturating_sub(2));
+        cursor = m.draw(cols, 1, rows.saturating_sub(2));
     }
     if let Some(k) = &app.keybox {
-        cursor = k.draw(h.art_left, 1, rows.saturating_sub(2));
+        cursor = k.draw(cols, 1, rows.saturating_sub(2));
     }
     cursor
+}
+
+fn home_path(path: &str, home: &str) -> String {
+    let path = path.trim_end_matches('/');
+    if !home.is_empty() {
+        if let Some(tail) = path.strip_prefix(home.trim_end_matches('/')) {
+            if tail.is_empty() || tail.starts_with('/') {
+                return format!("~{}", tail);
+            }
+        }
+    }
+    let at = path.rmatch_indices('/').nth(1).map_or(0, |(i, _)| if i > 0 { i + 1 } else { 0 });
+    if path.is_empty() { String::from(".") } else { path[at..].to_string() }
 }
 
 /// The card for whatever waits for an answer, the row that must stay in view and
@@ -231,10 +255,8 @@ fn question(app: &App, width: usize) -> (Vec<Row>, usize, Option<usize>) {
 }
 
 fn engraved(app: &App, now: i64, cols: usize, spine: usize, focused: bool) {
-    ffi::put(0, 1, &"─".repeat(cols), theme::SHADOW, theme::BG, theme::PLAIN, cols);
-    let edge = (cols / 3).min(34);
-    ffi::put(0, 1, &"─".repeat(edge), theme::BRASS, theme::BG, theme::PLAIN, edge);
-    ffi::emblem(1, 1, cols.saturating_sub(1).min(8), false);
+    ffi::put(0, 1, &"─".repeat(cols), theme::BRASS, theme::BG, theme::PLAIN, cols);
+    ffi::emblem(0, 1, cols.min(scene::EMBLEM_COLS), false);
     if spine < cols {
         ffi::put(spine, 1, "┬", if focused { theme::GOLD } else { theme::BRASS }, theme::BG, theme::PLAIN, 1);
     }
@@ -273,11 +295,8 @@ fn right(y: usize, from: usize, cols: usize, s: &str, color: u32) {
     }
 }
 
-fn header(app: &App, cols: usize, home: bool) {
-    let mut x = if cols >= 56 { 8 } else { 1 };
-    if x > 1 {
-        ffi::emblem(1, 0, 5, false);
-    }
+fn header(app: &App, cols: usize) {
+    let mut x: usize = 1;
     x += ffi::put(x, 0, "MilkMan", theme::GOLD, theme::BG, theme::BOLD, cols.saturating_sub(x)) + 2;
     let (label, color) = match app.conn {
         Conn::Live => ("● LIVE", theme::GREEN),
@@ -286,10 +305,10 @@ fn header(app: &App, cols: usize, home: bool) {
         Conn::Offline => ("○ OFFLINE", theme::RED),
     };
     x += ffi::put(x, 0, label, color, theme::BG, theme::BOLD, cols.saturating_sub(x)) + 2;
-    if !home && !app.model.is_empty() {
+    if !app.model.is_empty() {
         x += ffi::put(x, 0, &app.model, theme::VIOLET, theme::BG, theme::PLAIN, cols.saturating_sub(x).min((cols / 3).max(14))) + 2;
     }
-    if !home && (!app.agent.is_empty() || app.in_subagent()) {
+    if !app.agent.is_empty() || app.in_subagent() {
         let name = if app.agent.is_empty() { "subagent" } else { app.agent.as_str() };
         let shown = if app.in_subagent() { format!("↳ {}", name) } else { name.to_string() };
         x += ffi::put(x, 0, &shown, if app.in_subagent() { theme::GOLD } else { theme::DIM }, theme::BG, theme::PLAIN, cols.saturating_sub(x).min(18)) + 2;
@@ -315,7 +334,7 @@ fn header(app: &App, cols: usize, home: bool) {
         let at = id.char_indices().rev().nth(5).map_or(0, |(i, _)| i);
         let short = format!("#{}", &id[at..]);
         let title = app.swarm.title_of(&app.session);
-        let label = if home || title.is_empty() || title.starts_with("New session") { short } else { title.to_string() };
+        let label = if title.is_empty() || title.starts_with("New session") { short } else { title.to_string() };
         right(0, x, cols, &clip(&label, (cols - x - 2).min(32)), theme::DIM);
     }
 }
@@ -326,6 +345,7 @@ fn menu(app: &App, x: usize, w: usize, bottom: usize, room: usize) {
     let n = found.len().min(room);
     let first = app.input.chosen().unwrap_or(0).saturating_sub(n.saturating_sub(1));
     let y = bottom - n;
+    let w = w.min(found.iter().map(|i| 16 + ffi::text_width(input::COMMANDS[*i].about)).max().unwrap_or(0));
     let mut i = 0;
     while i < n {
         let c = &input::COMMANDS[found[first + i]];
@@ -333,7 +353,12 @@ fn menu(app: &App, x: usize, w: usize, bottom: usize, room: usize) {
         ffi::put(x, y + i, &" ".repeat(w), theme::TEXT, theme::PANEL, theme::PLAIN, w);
         ffi::put(x + 1, y + i, if on { ">" } else { " " }, theme::GOLD, theme::PANEL, theme::BOLD, w.saturating_sub(1).min(1));
         ffi::put(x + 3, y + i, c.name, theme::GOLD, theme::PANEL, theme::BOLD, w.saturating_sub(3).min(12));
-        ffi::put(x + 15, y + i, c.about, theme::DIM, theme::PANEL, theme::PLAIN, w.saturating_sub(15));
+        let room = w.saturating_sub(15);
+        let shown = clip(c.about, room);
+        let shown = if shown.ends_with('…') {
+            shown.rfind(' ').map_or(shown.clone(), |at| format!("{}…", &shown[..at]))
+        } else { shown };
+        ffi::put(x + 15, y + i, &shown, theme::DIM, theme::PANEL, theme::PLAIN, room);
         i += 1;
     }
 }
@@ -390,7 +415,7 @@ pub fn count(n: i64) -> String {
     }
 }
 
-fn status(app: &App, focused: bool, only_bench: bool, entering: bool) {
+fn status(app: &App, now: i64, focused: bool, only_bench: bool, entering: bool, workbench: bool) {
     let cols = app.cols;
     if app.rows < 3 {
         return;
@@ -403,7 +428,8 @@ fn status(app: &App, focused: bool, only_bench: bool, entering: bool) {
         x += ffi::put(x, y, "waiting for your answer", theme::GOLD, theme::BG, theme::BOLD, cols);
     } else if app.busy {
         let word = if app.stopping { "stopping" } else { "working" };
-        x += ffi::put(x, y, word, theme::VIOLET, theme::BG, theme::PLAIN, cols);
+        let elapsed = (now - app.busy_since).max(0) / 1000;
+        x += ffi::put(x, y, &format!("{} {}s", word, elapsed), theme::VIOLET, theme::BG, theme::PLAIN, cols);
     } else if entering {
         x += ffi::put(x, y, "opening chat", theme::DIM, theme::BG, theme::PLAIN, cols);
     } else {
@@ -420,7 +446,7 @@ fn status(app: &App, focused: bool, only_bench: bool, entering: bool) {
         return;
     }
     x += 3;
-    if app.tokens_in + app.tokens_out > 0 && x < cols {
+    if !workbench && (app.tokens_in != 0 || app.tokens_out != 0 || app.cost != 0) && x < cols {
         let used = format!("{} in  {} out  {}", count(app.tokens_in), count(app.tokens_out), money(app.cost));
         x += ffi::put(x, y, &used, theme::DIM, theme::BG, theme::PLAIN, cols) + 3;
     }

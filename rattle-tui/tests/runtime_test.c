@@ -152,17 +152,17 @@ static void test_render(void) {
 
     rt_screen_resize(1, 1);
     rt_screen_clear(0);
-    rt_galaxy(3500, 500, 1000, 0, 0, 0, 1);
+    rt_galaxy(3500, 500, 8500, 0, 1000, 0, 0, 1, 1);
     rt_screen_present(-1, -1);
     off_t first = lseek(STDOUT_FILENO, 0, SEEK_CUR);
     rt_screen_clear(0);
     /* The reflected screen sample after a half-turn is the very same source
        cell, including its character, so the renderer has nothing to transmit. */
-    rt_galaxy(-2500, 500, 1000, 3142, 0, 0, 1);
+    rt_galaxy(-2500, 500, 8500, 3142, 1000, 0, 0, 1, 1);
     rt_screen_present(-1, -1);
     off_t rotated = lseek(STDOUT_FILENO, 0, SEEK_CUR);
     rt_screen_clear(0);
-    rt_galaxy(3500, 500, 1000, 0, 1, 0, 1);
+    rt_galaxy(3500, 500, 8500, 0, 0, 0, 0, 1, 1);
     rt_screen_present(-1, -1);
     off_t clipped = lseek(STDOUT_FILENO, 0, SEEK_CUR);
     rt_screen_present(-1, -1);
@@ -180,6 +180,7 @@ static void test_render(void) {
     rewind(output);
     char bytes[1024] = {0};
     CHECK(fread(bytes, 1, sizeof bytes - 1, output) > 0);
+    CHECK(strstr(bytes, "\x1b[38;2;108;91;122m\x1b[48;2;217;182;244m3") != NULL);
     const char *clear = strstr(bytes, "\x1b[2J");
     const char *second = clear ? strstr(clear + 4, "\x1b[2J") : NULL;
     CHECK(second && !strstr(second + 4, "\x1b[2J"));

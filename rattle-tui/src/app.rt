@@ -85,6 +85,7 @@ pub struct App {
     pub pid: i64,
     pub url: String,
     pub folder: String,
+    pub user_home: String,
     fetches: [Fetch; 3], // config, plugins, providers
     main_uses: (String, String), // model and agent of the main session while a subagent's shows
     armed_at: i64,   // when the keys of the current question start to work
@@ -140,6 +141,7 @@ pub fn run(options: Options) -> bool {
         pid: 0,
         url: String::new(),
         folder: String::new(),
+        user_home: std::env::var("HOME").unwrap_or_default(),
         fetches: [Fetch::new(), Fetch::new(), Fetch::new()],
         main_uses: (String::new(), String::new()),
         armed_at: 0,
@@ -176,6 +178,10 @@ impl App {
             if moving || self.dirty {
                 wait = drawn + FRAME_MS - now;
             }
+            let clock_at = if self.busy && self.scene.reduced {
+                self.busy_since + ((drawn - self.busy_since).max(0) / 1000 + 1) * 1000
+            } else { i64::MAX };
+            wait = least(wait, clock_at - now);
             if self.keys.waiting() || self.keys.pasting() {
                 wait = least(wait, ESC_MS);
             }
@@ -207,7 +213,7 @@ impl App {
             }
             // Echo typing at once. Everything else shares the frame rate, so a
             // burst of tokens costs one redraw.
-            if !self.quit && (echo || (moving || self.dirty) && now - drawn >= FRAME_MS) {
+            if !self.quit && (echo || now >= clock_at || (moving || self.dirty) && now - drawn >= FRAME_MS) {
                 self.refresh_bench(now);
                 self.scene.update(self.cols, self.rows, now, self.wants_chat(), self.dirty || echo);
                 self.refresh_status();
@@ -512,7 +518,8 @@ impl App {
         if self.swarm.has(&msg.session) {
             let status = match &msg.update {
                 Update::Started => Some(Status::Running),
-                Update::Succeeded | Update::Interrupted => Some(Status::Idle),
+                Update::Succeeded => Some(Status::Done),
+                Update::Interrupted => Some(Status::Idle),
                 Update::Failed(_) => Some(Status::Failed),
                 _ => None,
             };

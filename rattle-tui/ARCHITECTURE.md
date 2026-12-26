@@ -61,11 +61,12 @@ A decoded key ends it and goes through normal input. `/intro` uses the same cloc
 returns to the previous layout without replacing the composer. With reduced motion, there
 are no decorative deadlines. A small terminal skips the intro.
 
-`tools/gen-art.py` turns the homepage's galaxy cells and the fisherman's gold into a
-checked-in palette and cell table. The renderer unprojects the tilted disc, rotates it and
-samples the original cell's glyph and color together. The wordmark uses two raster sizes
-from a serif font, with bevels baked into the mask. Home reserves a clear column for the
-composer and clips the galaxy to the right; narrower terminals omit it. Home stops turning
+`tools/gen-art.py` bakes the homepage's galaxy cells, a weighted ellipse fit, and the approved
+palette and wordmark masks. The renderer rotates on the unprojected disc, bilinearly samples
+the source color, and reads the glyph from a finer lattice in that same space. The wordmark
+uses the 66×8 serif mask or a smaller sans mask, with top-left light on the bevel. Home dims
+the galaxy softly near its text. Below 104 columns the disc moves farther right, and below
+72×18 it is omitted. Home stops turning
 after ten quiet seconds. Animation shares the 33 ms frame budget, samples the clock rather
 than counting frames, and finishes early after repeated presents over 90 ms.
 
@@ -73,7 +74,9 @@ A prompt, opened session or transcript notice starts the 450 ms move into Chat. 
 appears once the galaxy reaches the header rule. `/clear` returns Home and keeps the edit index;
 a new session starts with an empty index. Chat puts art on its header and edges. A split gives
 Chat 58% and animates the workbench for 200 ms without rewrapping the transcript each
-frame. Below 104 columns it shows one pane at a time. The first edit or subagent can open
+frame. Edit cards collapse to one line in split; Ctrl-O opens them. Workbench diff lines are
+clipped in the overview and wrap with a hanging indent in the expanded view. Below 104
+columns it shows one pane at a time. The first edit or subagent can open
 the workbench at 116 columns until the user chooses a layout. File rows and diffs come
 from transcript cards; agents, MCP and usage use the same state as their pickers.
 
@@ -86,6 +89,8 @@ same PTY screen to record PNGs and a video. The intro check measures bytes and p
 with the runtime's optional `MILKMAN_FRAME_LOG` trace.
 
 ## C and Rattle
+
+The Linux binary links against `libc.so.6` and `libm.so.6`.
 
 Only `src/ffi.rt` contains `unsafe`. The rules for the boundary:
 

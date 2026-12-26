@@ -25,6 +25,7 @@ class Mock(ThreadingHTTPServer):
         self.log = []
         self.bodies = []
         self.directories = set()
+        self.directory = "/a b"
         self.sessions = {SID: {"title": "First session", "messages": []}}
         self.asks, self.forms, self.diffs, self.active = [], [], [], {}
         self.children = []
@@ -46,6 +47,10 @@ class Mock(ThreadingHTTPServer):
         self.done = threading.Event()
         self.stop = threading.Event()
         self.reply = threading.Event()
+        self.coding_edits = threading.Event()
+        self.coding_finish = threading.Event()
+        self.coding_edits.set()
+        self.coding_finish.set()
         self.url = f"http://127.0.0.1:{self.server_port}"
         threading.Thread(target=self.serve_forever, daemon=True).start()
 
@@ -187,16 +192,17 @@ class Mock(ThreadingHTTPServer):
         self.event("session.renamed", title="Argument parser hardening")
         self.event("session.text.ended", assistantMessageID="msg_plan", ordinal=0,
                    text="## Parser boundary\n**Two flags** could swallow the next option. Keep `--` as a delimiter.")
+        self.coding_edits.wait(8)
+        self.tool("call_cases", "edit", {"path": "tests/args.rs", "oldString": "", "newString": 'assert_eq!(parse(["--", "-q"]).args, ["-q"]);'})
+        self.tool_result("call_cases", "Added a regression case")
         task = {"agent": "explore", "description": "Trace parser callers", "prompt": "Check who uses parse_args"}
         self.tool("call_child", "subagent", task)
         self.child("ses_trace", "explore", "Trace parser callers")
         self.tool_result("call_child", "The subagent is working in the background (sessionID: ses_trace).\nDO NOT sleep, poll, or duplicate this subagent's work.")
-        self.tool("call_cases", "edit", {"path": "tests/args.rs", "oldString": "", "newString": 'assert_eq!(parse(["--", "-q"]).args, ["-q"]);'})
-        self.tool_result("call_cases", "Added a regression case")
-        old = 'fn parse(args: &[&str]) -> Command {\n    let mut command = Command::default();\n    command.args.extend(args);\n    command\n}'
-        new = 'fn parse(args: &[&str]) -> Command {\n    let mut command = Command::default();\n    let mut literal = false;\n    for arg in args.iter().copied() {\n        match (literal, arg) {\n            (false, "--") => literal = true,\n            (false, "-q") => command.quiet = true,\n            (_, value) => command.args.push(value),\n        }\n    }\n    command\n}'
+        old = 'fn parse(args: &[&str]) -> Command {\n    let mut cmd = Command::default();\n    cmd.args.extend(args);\n    cmd\n}'
+        new = 'fn parse(args: &[&str]) -> Command {\n    let mut cmd = Command::default();\n    let mut literal = false;\n    for arg in args.iter().copied() {\n        match (literal, arg) {\n            (false, "--") => literal = true,\n            (false, "-q") => cmd.quiet = true,\n            (_, val) => cmd.args.push(val),\n        }\n    }\n    cmd\n}'
         self.tool("call_parser", "edit", {"path": "src/args.rs", "oldString": old, "newString": new})
-        time.sleep(.24)
+        self.coding_finish.wait(8)
         self.tool_result("call_parser", "Edited src/args.rs")
         self.event("session.text.ended", sessionID="ses_trace", assistantMessageID="msg_trace", ordinal=0,
                    text="Only the CLI calls this parser. The config reader is separate.")
@@ -402,12 +408,12 @@ class Handler(BaseHTTPRequestHandler):
             s.created += 1
             s.sessions.setdefault(sid, {"title": "", "messages": []})
             model = json.loads(body).get("model") or {"id": "vendor/model-x", "providerID": "mock"}
-            return self.answer(200, {"data": {"id": sid, "model": model, "location": {"directory": "/a b"}}})
+            return self.answer(200, {"data": {"id": sid, "model": model, "location": {"directory": s.directory}}})
         if path == "/api/session":
             if "null" not in query["parentID"]:
                 (parent,) = query["parentID"]
                 return self.answer(200, {"data": [c for c in s.children if c.get("parentID", parent) == parent][::-1]})
-            assert query["directory"] == ["/a b"], query
+            assert query["directory"] == [s.directory], query
             rows = [{"id": k, "title": v["title"], "time": {"updated": (time.time() - 7300) * 1000}} for k, v in s.sessions.items()]
             return self.answer(200, {"data": rows})
         if path == "/api/session/active":

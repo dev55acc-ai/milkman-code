@@ -17,9 +17,9 @@ from mock_server import Mock
 from vt import Tui
 
 
-CW, CH = 10, 20
+CW, CH = 11, 22
 FONT_DIR = Path('/usr/share/fonts/truetype/dejavu')
-FONTS = {style: ImageFont.truetype(str(FONT_DIR / f'DejaVuSansMono{face}.ttf'), 16)
+FONTS = {style: ImageFont.truetype(str(FONT_DIR / f'DejaVuSansMono{face}.ttf'), 18)
          for style, face in (('plain', ''), ('bold', '-Bold'), ('italic', '-Oblique'))
          if (FONT_DIR / f'DejaVuSansMono{face}.ttf').exists()}
 
@@ -29,26 +29,23 @@ def rgb(n):
 
 
 @lru_cache(maxsize=8192)
-def tile(glyph, style, w):
-    fg, bg, attrs = style
-    if 7 in attrs:
-        fg, bg = bg, fg
-    im = Image.new('RGB', (w * CW, CH), rgb(bg))
+def ink(glyph, attrs, w):
+    im = Image.new('L', (w * CW + 4, CH + 4))
     d = ImageDraw.Draw(im)
     font = FONTS.get('bold' if 1 in attrs else 'italic' if 3 in attrs else 'plain', FONTS['plain'])
+    mid_x, mid_y = CW // 2 + 2, CH // 2 + 2
     if glyph == '─':
-        d.line((0, CH // 2, w * CW, CH // 2), rgb(fg))
+        d.line((2, mid_y, w * CW + 1, mid_y), 255)
     elif glyph == '│':
-        d.line((CW // 2, 0, CW // 2, CH), rgb(fg))
+        d.line((mid_x, 2, mid_x, CH + 1), 255)
     elif glyph in '╭╮╰╯┬' and glyph:
-        x, y = CW // 2, CH // 2
         if glyph in '╭╰┬':
-            d.line((x, y, CW, y), rgb(fg))
+            d.line((mid_x, mid_y, CW + 1, mid_y), 255)
         if glyph in '╮╯┬':
-            d.line((0, y, x, y), rgb(fg))
-        d.line((x, y, x, CH if glyph in '╭╮┬' else 0), rgb(fg))
-    elif glyph.strip():
-        d.text((w * CW / 2, CH - 5), glyph, font=font, fill=rgb(fg), anchor='ms')
+            d.line((2, mid_y, mid_x, mid_y), 255)
+        d.line((mid_x, mid_y, mid_x, CH + 1 if glyph in '╭╮┬' else 2), 255)
+    else:
+        d.text((w * CW / 2 + 2, CH - 3 + 2), glyph, font=font, fill=255, anchor='ms')
     return im
 
 
@@ -61,12 +58,20 @@ def snap(s):
 def paint(frame):
     cols, rows, cells, cursor = frame
     im = Image.new('RGB', (cols * CW, rows * CH))
+    d = ImageDraw.Draw(im)
     for y, row in enumerate(cells):
-        for x, (glyph, style) in enumerate(row):
-            if not glyph or glyph == ' ' and style[1] == 0 and 7 not in style[2]:
+        for x, (_, (fg, bg, attrs)) in enumerate(row):
+            fill = fg if 7 in attrs else bg
+            if fill:
+                d.rectangle((x * CW, y * CH, (x + 1) * CW - 1, (y + 1) * CH - 1), fill=rgb(fill))
+    for y, row in enumerate(cells):
+        for x, (glyph, (fg, bg, attrs)) in enumerate(row):
+            if not glyph.strip():
                 continue
             wide = x + 1 < cols and row[x + 1][0] == ''
-            im.paste(tile(glyph, style, 2 if wide else 1), (x * CW, y * CH))
+            mask = ink(glyph, attrs, 2 if wide else 1)
+            box = (x * CW - 2, y * CH - 2, x * CW - 2 + mask.width, y * CH - 2 + mask.height)
+            im.paste(rgb(bg if 7 in attrs else fg), box, mask)
     if cursor:
         x, y = cursor
         ImageDraw.Draw(im).rectangle((x * CW, y * CH + 3, x * CW + 1, y * CH + CH - 3), fill='#f1d78c')
@@ -101,6 +106,9 @@ def record(binary, out):
     with tempfile.TemporaryDirectory(prefix='rattle-capture-') as home:
         env = {'HOME': home, 'PATH': os.environ.get('PATH', ''), 'TERM': 'xterm-256color',
                'LANG': 'C.UTF-8', 'OPENCODE_PASSWORD': 'mock-pass'}
+        m.directory = f'{home}/src/milkman'
+        m.coding_edits.clear()
+        m.coding_finish.clear()
         t = Tui([str(binary), '--server', m.url], env, 120, 36, cwd=home)
         start = time.monotonic()
         t.screen.on_frame = lambda s: frames.append((time.monotonic() - start, snap(s)))
@@ -109,26 +117,36 @@ def record(binary, out):
             shots[name] = frames[-1][1]
 
         try:
-            for name, at in [('01-opening-core', .18), ('02-wordmark-flight', 1.20), ('03-wordmark-locked', 1.72),
+            for name, at in [('01-opening-core', .11), ('02-wordmark-flight', 1.20), ('03-wordmark-locked', 1.72),
                              ('04-arriving-home', 2.27), ('05-home-ready', 2.72)]:
                 t.pump(max(0, start + at - time.monotonic()))
                 still(name)
             t.wait('Ask for anything')
-            t.pump(.32)
-            t.send('/focus\r')  # keep the first turn fullscreen
-            t.send('Polish the argument parser\r')
-            t.pump(.28)
+            t.pump(.65)
+            for i, c in enumerate('Polish the argument parser'):
+                t.send(c)
+                t.pump(.045 if i % 4 else .075)
+            t.pump(.38)
+            t.send('\r')
+            t.pump(.22)
             still('06-entering-chat')
-            t.wait('All four argument tests pass.')
-            t.wait(' ready')
-            t.pump(.35)
-            still('07-chat')
+            t.pump(.10)
+            still('06b-arriving-rule')
+            t.wait('Parser boundary')
+            t.pump(.7)
             m.mcp_set('docs', 'connected', title='Project documentation')
             m.mcp_set('repository', 'connected', title='Repository tools')
             t.wait('MCP ●2')
-            t.send('/split\r')
+            m.coding_edits.set()  # the arriving edit opens the workbench
             t.wait('DIFF  /  src/args.rs')
-            t.pump(.36)
+            t.wait(lambda: t.screen.cells[1][69] == '┬')
+            t.wait(lambda: any(c in '0368X9SA' for c in t.screen.cells[1][18:67]) and 'working' in t.screen.lines()[-1])
+            still('13-comet-busy')
+            t.pump(.48)
+            m.coding_finish.set()
+            t.wait('All four argument tests pass.')
+            t.wait(' ready')
+            t.pump(.65)
             still('08-split')
             t.send('\t')
             t.wait('WORKBENCH FOCUS')
@@ -138,16 +156,37 @@ def record(binary, out):
             t.wait(lambda: t.screen.clears == 2)
             t.pump(.24)
             still('10-split-wide')
-            t.resize(80, 24)
+            t.resize(120, 36)
             t.wait(lambda: t.screen.clears == 3)
+            t.send('\x14')
+            t.pump(.3)
+            t.wait('All four argument tests pass.')
+            if '▌> Polish the argument parser' not in t.screen.text():
+                t.send('\x1b[5~')
+                t.wait('▌> Polish the argument parser')
+            still('07-chat')
+            t.pump(.52)
+            t.send('\x1b')
+            t.resize(80, 24)
+            t.wait(lambda: t.screen.clears == 4)
+            t.send('\x14')
+            t.wait('DIFF  /  src/args.rs')
             t.pump(.25)
             still('11-workbench-narrow')
             t.send('\x1b')
             t.wait('All four argument tests pass.')
             t.pump(.34)
             still('12-chat-narrow')
+            t.resize(160, 45)
+            t.wait(lambda: t.screen.clears == 5)
+            t.send('/clear\r')
+            t.wait('● live  ·  ~/src/milkman')
+            t.pump(.48)
+            still('14-home-wide')
             duration = time.monotonic() - start
         finally:
+            m.coding_edits.set()
+            m.coding_finish.set()
             t.close()
             m.shutdown()
     for name, frame in shots.items():

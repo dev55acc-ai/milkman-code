@@ -15,6 +15,7 @@ cd rattle-tui
 
 Building needs `curl`, `tar`, `sha256sum`, `file` and `cc`/`gcc`, on a CPU with AVX2. Running
 needs `milkman` on `PATH` or in `~/.local/bin`, or named by `MILKMAN_BIN`.
+The Linux executable links against glibc (`libc.so.6` and `libm.so.6`).
 
 The opening leads into Home while the server starts. Press any key to skip it and keep
 that input. Use `--no-intro` or `MILKMAN_NO_INTRO=1` to start at Home, or

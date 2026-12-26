@@ -48,11 +48,11 @@ pub struct Block {
 }
 
 impl Block {
-    fn lay(&mut self, width: usize, open: bool) {
+    fn lay(&mut self, width: usize, open: bool, compact: bool) {
         self.width = width;
         self.rows.clear();
         match &self.card {
-            Some(card) => self.rows = card.layout(self.state == State::Failed, self.state == State::Running, open || self.kind == Kind::Diff, width),
+            Some(card) => self.rows = card.layout(self.state == State::Failed, self.state == State::Running, open || self.kind == Kind::Diff, compact, width),
             None => self.extend(),
         }
     }
@@ -101,6 +101,7 @@ pub struct Viewport {
     width: usize,
     height: usize,
     open: bool, // cards show everything
+    compact: bool, // the workbench shows diffs instead of the tool card
     pub edit_rev: usize,
 }
 
@@ -116,7 +117,7 @@ const GUTTER: usize = 3;
 
 impl Viewport {
     pub fn new() -> Viewport {
-        Viewport { blocks: Vec::new(), hidden: 0, top: 0, follow: true, width: 80, height: 20, open: false, edit_rev: 1 }
+        Viewport { blocks: Vec::new(), hidden: 0, top: 0, follow: true, width: 80, height: 20, open: false, compact: false, edit_rev: 1 }
     }
 
     pub fn is_empty(&self) -> bool {
@@ -171,14 +172,14 @@ impl Viewport {
         edits
     }
 
-    pub fn diff_rows(&self, edit: &Edit, width: usize) -> Vec<Row> {
+    pub fn diff_rows(&self, edit: &Edit, width: usize, expanded: bool) -> Vec<Row> {
         let mut rows = Vec::new();
         for (i, k) in edit.pieces.iter() {
             if let Some(card) = &self.blocks[*i].card {
                 if !rows.is_empty() {
                     rows.push(Row::of(Vec::new(), theme::BG));
                 }
-                card.diff_rows(*k, width, &mut rows);
+                card.diff_rows(*k, width, expanded, &mut rows);
             }
         }
         rows
@@ -206,7 +207,7 @@ impl Viewport {
             rows: Vec::new(),
             width: 0,
         };
-        block.lay(self.width, self.open);
+        block.lay(self.width, self.open, self.compact);
         self.blocks.insert(at, block);
         if at < self.hidden {
             self.edit_rev += 1;
@@ -258,7 +259,7 @@ impl Viewport {
         if b.text != text || !b.whole {
             b.text = text;
             b.whole = true;
-            b.lay(width, open);
+            b.lay(width, open, self.compact);
         }
     }
 
@@ -282,7 +283,7 @@ impl Viewport {
                     self.edit_rev += 1;
                 }
                 b.card = Some(card);
-                b.lay(width, open);
+                b.lay(width, open, self.compact);
             }
             None => {
                 let at = self.blocks.len();
@@ -308,7 +309,7 @@ impl Viewport {
                 }
             }
             b.state = if ok { State::Done } else { State::Failed };
-            b.lay(width, open);
+            b.lay(width, open, self.compact);
             return child;
         }
         String::new()
@@ -325,7 +326,7 @@ impl Viewport {
                     if !answer.is_empty() {
                         card.answer = clean(answer);
                     }
-                    b.lay(self.width, self.open);
+                    b.lay(self.width, self.open, self.compact);
                 }
             }
         }
@@ -349,7 +350,7 @@ impl Viewport {
         let open = self.open;
         for b in self.blocks[self.hidden..].iter_mut() {
             if b.kind == Kind::Tool {
-                b.lay(width, open);
+                b.lay(width, open, self.compact);
             }
         }
     }
@@ -381,7 +382,7 @@ impl Viewport {
                     let b = &mut self.blocks[i];
                     b.card = Some(card);
                     b.state = e.state;
-                    b.lay(width, open);
+                    b.lay(width, open, self.compact);
                 }
             } else {
                 // Text that streamed in while history was loading is longer.
@@ -425,7 +426,7 @@ impl Viewport {
                     self.edit_rev += 1;
                 }
                 b.state = State::Failed;
-                b.lay(width, open);
+                b.lay(width, open, self.compact);
             }
         }
     }
@@ -444,10 +445,10 @@ impl Viewport {
     }
 
     /// Fit a new size, keeping the text at the top of the view in place.
-    pub fn resize(&mut self, cols: usize, height: usize) {
+    pub fn resize(&mut self, cols: usize, height: usize, compact: bool) {
         let width = if cols > GUTTER + 2 { cols - GUTTER - 1 } else { 1 };
         self.height = height;
-        if width == self.width {
+        if width == self.width && compact == self.compact {
             return;
         }
         let mut anchor = None;
@@ -465,9 +466,10 @@ impl Viewport {
             }
         }
         self.width = width;
+        self.compact = compact;
         let open = self.open;
         for b in self.blocks[self.hidden..].iter_mut() {
-            b.lay(width, open);
+            b.lay(width, open, compact);
         }
         if let Some((i, at, past)) = anchor {
             let mut row = 0;

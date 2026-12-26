@@ -91,8 +91,8 @@ class Live:
         if self.intro:
             self.t.wait(lambda: self.t.screen.synced and self.t.children(), 1.2, "server child during the intro")
             assert not self.t.screen.modes.get("25") and "Ask for anything" not in self.t.screen.text()
-        self.t.wait("● LIVE", 40)
-        self.t.wait(lambda: bool(re.search(r"#\w+", self.t.screen.lines()[0])), 20, "a session in Home")
+        self.t.wait("● live", 40)
+        self.t.wait("naïve work  ·  fake/echo", 20)  # folder and model arrive with the session
         (self.server,) = self.t.children()
         return self
 
@@ -112,8 +112,8 @@ class Attached:
         self.m = Mock()
         self.t = Tui([BIN, "--no-intro", "--server", self.m.url], env(self.dir.name, OPENCODE_PASSWORD="mock-pass", **{k: v.replace("{url}", self.m.url) for k, v in self.env.items()}), self.cols, self.rows, cwd=self.dir.name)
         self.t.cwd = self.dir.name
-        self.t.wait("● LIVE")
-        self.t.wait("#mock")
+        self.t.wait("● live")
+        self.t.wait("/a b  ·  mock/vendor/model-x")
         return self.t, self.m
 
     def __exit__(self, *a):
@@ -238,10 +238,10 @@ def server_dies():
 
 def no_clears():
     """no ESC[2J after the first frame, across animation, typing, streaming and scrolling"""
-    with Attached() as (t, m):
+    with Attached(71, 30) as (t, m):
         t.pump(1)
         t.send("go\r")
-        t.wait("tok99 naïve 日本語 done.")
+        t.wait("done.")
         t.wait(" ready")
         t.send("/clear\rscroll\r")
         t.wait("row 199")
@@ -534,8 +534,8 @@ def session_picker():
         assert t.screen.lines()[2:6] == ["▌> old prompt 0", "", "▌> old prompt 1", ""], t.screen.text()
         m.event("session.text.delta", assistantMessageID="x", ordinal=0, delta="for the other session")
         t.send("/new\r")
-        t.wait("#new1")
-        t.wait("Ask for anything")
+        t.wait("@ files")
+        assert session_id(t) == "ses_new1"
         assert m.creates[-1]["model"] == {"id": "vendor/model-x", "providerID": "mock"}, m.creates
         assert "old prompt" not in t.screen.text() and "for the other" not in t.screen.text()
         t.send("/sessions\r")
@@ -763,7 +763,8 @@ def live_work():
         t.wait("Now using fake/other.")
         assert "fake/other" in t.screen.lines()[0]
         t.send("/new\r")
-        t.wait(lambda: "@ files" in t.screen.text() and re.search(r"#\w+", t.screen.lines()[0]) and "#" + sid[-6:] not in t.screen.lines()[0], 10, "a new session")
+        t.wait("@ files", 10)
+        t.wait("naïve work  ·  fake/other", 10)
         assert session_id(t) != sid
         assert "fake/other" in t.screen.text()
         t.send("/sessions\r")
@@ -919,7 +920,7 @@ def swarm():
         t.wait("● LIVE")
         t.send("\x07")
         t.wait("Write the tests")
-        t.wait(lambda: s.text().count("○ idle") == 2 and s.text().count("✗ error") == 1, 3, "the finished ones")
+        t.wait(lambda: s.text().count("✓ done") == 2 and s.text().count("✗ error") == 1, 3, "the finished ones")
         t.send("\x07")
         t.wait(lambda: "Esc close" not in s.text(), 3, "Ctrl-G to close it")
         assert any(v.startswith("GET /api/session?") and f"parentID={SID}" in v for v in m.log)
@@ -950,7 +951,8 @@ def agents():
         t.send("/agent plan\r")
         t.wait(lambda: m.bodies[-1] == {"agent": "plan"}, 3, "the switch")
         t.send("/new\r")
-        t.wait("#new1")
+        t.wait("@ files")
+        assert session_id(t) == "ses_new1"
         assert m.creates[-1]["agent"] == "plan", m.creates
         one_clear(t)
 
@@ -1116,6 +1118,8 @@ def mcp():
     """/mcp: states, errors, Enter and Space over HTTP, live events, hotkeys and filter, header badge, empty state"""
     with Attached() as (t, m):
         s = t.screen
+        t.send("/connect\r")
+        t.wait("● LIVE")
         assert "MCP" not in s.lines()[0]
         t.send("/mcp\r")
         t.wait("No MCP servers are set up")
@@ -1274,6 +1278,7 @@ def live_setup():
     servers = {"demo": tool, "off.one two": {**tool, "disabled": True}, "broken": {"type": "local", "command": ["/no/such/program"]}}
     with Live(mcp={"servers": servers}, lsp={"rust": {"command": ["rust-analyzer"], "extensions": [".rs"]}}) as l:
         t, s = l.t, l.t.screen
+        t.send("/connect\r")
         t.wait("MCP ●1 ✗1", 20)
         t.send("/mcp\r")
         t.wait("Demo Tools")
@@ -1320,21 +1325,36 @@ def intro_scenes():
             t.wait(lambda: t.screen.synced >= 2)
             first = t.screen.lines()
             assert not t.screen.modes.get("25") and "MilkMan" not in t.screen.text()
+            core = ''.join(row[30:90] for row in first[10:30])
+            assert len(set(core) & set('0368X9SA')) >= 6 and sum(a != b for a, b in zip(core, core[1:])) > len(core) / 2
             t.pump(.37)
             second = t.screen.lines()
             changed = sum(a != b for row1, row2 in zip(first, second) for a, b in zip(row1, row2))
             assert changed > 500, changed  # glyphs move to different cells, independently of palette changes
-            assert "POST /api/session" in m.log and "● LIVE" not in t.screen.text()
-            t.wait(lambda: t.screen.modes.get("25") and draft(t) == "" and "#mock" in t.screen.lines()[0], 4, "Home with the composer")
+            assert "POST /api/session" in m.log and "● live" not in t.screen.text()
+            t.wait(lambda: t.screen.modes.get("25") and draft(t) == "" and "● live" in t.screen.text(), 4, "Home with the composer")
             elapsed = time.monotonic() - start
             assert 2.4 <= elapsed <= 3.1, elapsed
             frame = t.screen.lines()
-            left = [r[:71].rstrip() for r in frame[2:]]
+            assert "#mock" not in t.screen.text() and "MilkMan" not in t.screen.text(), "Home has no masthead"
+            assert "● live  ·  /a b  ·  mock/vendor/model-x" in t.screen.text() and "default agent" not in t.screen.text()
+
+            def mask():
+                return [''.join('#' if bg >> 16 > 100 and (bg >> 16) > (bg & 255) else '.'
+                                for _, bg, _ in row[3:69]) for row in t.screen.styles[8:16]]
+
+            gold = mask()
+            assert gold[0] == "###....###.####.####....####.####.###....###.....##.....###...####"
+            assert gold[-1] == "####..####.####.#######.####.####.####..####.####..####.####....##"
+            assert all(r.count('#') >= 21 for r in gold)
+            assert t.screen.styles[8][3][:2] == (0x8f7539, 0xe8bd5c), "top-left bevel has the prototype's soft ink"
+            box_y = draft_rows(t)[1] - 1
+            assert t.screen.cells[box_y][3] == '╭' and t.screen.cells[box_y][68] == '╮'
             frames = [tuple(map(int, ln.split())) for ln in open(log)]
             intro = [f for f in frames if f[0] - frames[0][0] < 2_600_000]
             assert 50 < len(intro) <= 87, len(intro)
             t.pump(.16)
-            assert [r[:71].rstrip() for r in t.screen.lines()[2:]] == left and t.screen.lines() != frame
+            assert mask() == gold and t.screen.lines() != frame
             one_clear(t)
             t.pump(10.2)
             idle = len(t.raw)
@@ -1344,8 +1364,7 @@ def intro_scenes():
             try:
                 reduced.wait("Ask for anything")
                 reduced.wait("mock/vendor/model-x")
-                assert [r[:71].rstrip() for r in reduced.screen.lines()[2:]] == left
-                assert reduced.screen.lines()[2:] == frame[2:], "the last Intro frame is the static Home composition"
+                assert reduced.screen.lines() == frame, "the last Intro frame is the static Home composition"
             finally:
                 reduced.close()
             sizes = [f[1] for f in intro]
@@ -1395,6 +1414,7 @@ def intro_input():
                         edge = t.screen.cells[1][:]
                         t.pump(.32)
                         assert t.screen.cells[1] == edge
+                        t.wait("working 1s", 2)
                         t.send(CTRL_C)
                         t.wait("Stopped.")
                 finally:
@@ -1420,6 +1440,15 @@ def intro_input():
             try:
                 t.wait("Ask for anything", .8)
                 assert t.screen.modes.get("25")
+                assert t.screen.look("MILKMAN") == (GOLD, 0, BOLD)
+            finally:
+                t.close()
+            t = raw_tui(m, home, "--no-intro", cols=64, rows=20)
+            try:
+                t.wait("Ask for anything", .8)
+                mask = [''.join('#' if bg else '.' for _, bg, _ in row[2:45]) for row in t.screen.styles[4:9]]
+                assert mask[0] == "##...##.##.##....##.##.##...##..###..##..##"
+                assert mask[-1] == "##...##.##.#####.##.##.##...##.##.##.##..##"
             finally:
                 t.close()
         finally:
@@ -1458,6 +1487,22 @@ def slow_intro():
             m.shutdown()
 
 
+def scene_rail():
+    """the collapsing disc lands within a dim violet emblem and leaves an even idle rule"""
+    with Attached(120, 36) as (t, m):
+        rail = []
+        t.screen.on_frame = lambda s: rail.append(s.styles[1][:]) if s.lines()[0].startswith(" MilkMan") else None
+        m.event("session.text.delta", assistantMessageID="msg_rail", ordinal=0, delta="The transcript opens.")
+        t.wait("The transcript opens.")
+        t.wait(" ready")
+        assert len(rail) >= 3 and any(row[:14] != rail[-1][:14] for row in rail[:-1]), "the disc animated into the emblem"
+        assert all(row[14:] == rail[-1][14:] for row in rail), "art escaped the emblem onto the idle rule"
+        assert len(set(rail[-1][14:])) == 1
+        assert max(bg & 255 for _, bg, _ in rail[-1][:14]) < 190
+        assert all((fg & 255) > (bg & 255) for fg, bg, _ in rail[-1][:12])
+        one_clear(t)
+
+
 def workspace():
     """Home-to-Chat typing, real edit aggregation and diff, auto-open, layout commands, focus and resize"""
     with Attached(120, 36) as (t, m):
@@ -1471,11 +1516,19 @@ def workspace():
         t.wait("row 199")
         t.wait(" ready")
         assert draft(t) == "during" and draft_rows(t)[1] == 33
+        assert s.lines()[0].startswith(" MilkMan  ● LIVE") and len(set(s.styles[1][14:])) == 1
         t.send("\x15")
         m.event("session.execution.started")
-        m.tool("one", "edit", {"path": "src/a.rs", "oldString": "old();", "newString": "new();"})
+        long = "let extended = call(argument_one, argument_two, argument_three, argument_four);"
+        m.tool("one", "edit", {"path": "src/a.rs", "oldString": "old();", "newString": f"new();\n{long}"})
         t.wait(lambda: "EDITS" in right() and "+new();" in right(), 3, "auto-opening live edit")
         m.tool_result("one", "Edited src/a.rs")
+        t.wait(lambda: "✓ edit  src/a.rs  +2 -1" in left(), 3, "one-line edit card")
+        t.wait(lambda: "+new();" not in left() and "…" in right() and "argument_four" not in right(), 3, "one clipped diff after the split settles")
+        t.send("\x0f")
+        t.wait(lambda: "+new();" in left(), 3, "Ctrl-O opens edit previews in split")
+        t.send("\x0f")
+        t.wait(lambda: "+new();" not in left(), 3, "Ctrl-O restores one-line edits")
         m.tool("bad", "write", {"path": "failed.txt", "content": "wrong"})
         m.event("session.tool.failed", id="bad", error={"message": "not written"})
         m.tool("two", "edit", {"path": "src/a.rs", "oldString": "new();", "newString": "latest();\nextra();"})
@@ -1483,8 +1536,11 @@ def workspace():
         m.tool("three", "write", {"path": "many.txt", "content": "".join(f"example {i}\n" for i in range(75))})
         m.tool_result("three", "Wrote the file")
         m.event("session.execution.succeeded")
-        t.wait(lambda: "src/a.rs" in right() and "DIFF  /  many.txt" in right() and "+3 -2" in right(), 3, "two edits aggregated, newest selected")
+        t.wait(lambda: "src/a.rs" in right() and "DIFF  /  many.txt" in right() and "+4 -2" in right(), 3, "two edits aggregated, newest selected")
         assert "failed.txt" not in right()
+        m.event("session.usage.updated", cost=.25, tokens={"input": 3300, "output": 22})
+        t.wait("3.3k in  22 out  $0.2500")
+        assert s.text().count("$0.2500") == 1 and "$0.2500" not in s.lines()[-1]
         m.child("ses_work", "explore", "Read parser fixtures")
         m.add("user", "ses_work", text="List parser fixtures")
         m.add("assistant", "ses_work", content=[{"type": "text", "text": "Parser fixtures found."}])
@@ -1498,7 +1554,7 @@ def workspace():
             samples.append((tuple(s.cells[1]), tuple(r[x] for r in s.cells[2:-1])))
         assert len({a for a, _ in samples}) > 5 and len({b for _, b in samples}) > 3
         m.child_done("ses_work")
-        t.wait(lambda: "○ idle" in right() and "◆ 1 agent" not in s.lines()[0], 3, "child to settle")
+        t.wait(lambda: "✓ done" in right() and "◆ 1 agent" not in s.lines()[0], 3, "child to settle")
         t.pump(.1)
         idle = len(t.raw)
         t.pump(.55)
@@ -1512,6 +1568,12 @@ def workspace():
         y = next(i for i, row in enumerate(s.lines()) if "+latest();" in row[at:])
         x = s.lines()[y].index("+latest();", at)
         assert {bg for _, bg, _ in s.styles[y][x:x + len("+latest();")]} == {ADD_BG}
+        t.send("\r")
+        t.wait(lambda: "argument_four" in right() and "EDITS" not in right(), 3, "expanded diff wraps")
+        wrap_y = next(i for i, row in enumerate(s.lines()) if "argument_four" in row[at:])
+        assert s.cells[wrap_y][at + 2:at + 4] == [" ", " "] and s.styles[wrap_y][at + 2][1] == ADD_BG
+        t.send("\r")
+        t.wait(lambda: "EDITS" in right(), 3, "close expanded diff")
         t.send("\x1b[A\r\x1b[F")
         t.wait(lambda: "example 74" in right() and "EDITS" not in right(), 3, "Enter expands and End scrolls")
         t.resize(80, 24)
@@ -1560,6 +1622,7 @@ def auto_agent():
             if explicit:
                 t.send("/focus\r")
                 t.pump(.1)
+            m.event("session.text.delta", assistantMessageID="msg_delegating", ordinal=0, delta="Delegating the examples.")
             m.child("ses_work", "explore", "Gather parser examples")
             t.wait("◆ 1 agent")
             t.pump(.5)
@@ -1580,6 +1643,7 @@ def workspace_flood():
     with Attached(120, 36) as (t, m):
         t.send("/split\r")
         t.wait("Edits appear as tools change files.")
+        assert "0 in  0 out" not in t.screen.text()
         t.send("flood\r")
         t.wait("● w0", 20)
         typed, slowest = "", 0
@@ -1645,11 +1709,41 @@ def model_rank():
         one_clear(t)
 
 
+def responsive_menu():
+    """medium Home keeps its disc; slash suggestions replace the hint and follow Tab in Home and Chat"""
+    with Attached(80, 24, MILKMAN_REDUCED_MOTION="1") as (t, m):
+        s = t.screen
+        assert any(bg & 255 > 120 for row in s.styles[4:20] for _, bg, _ in row[56:])
+        assert sum(1 for _, bg, _ in s.styles[5][2:45] if bg >> 16 > 100) >= 15
+        hint_y, _ = s.find("Enter send   / commands")
+
+        def selected():
+            text = draft(t)
+            return text.startswith('/') and any(row.lstrip().startswith(f'> {text} ') for row in s.lines())
+
+        t.send("/\t")
+        t.wait(selected, 2, "visible Home selection")
+        assert "/models" in s.lines()[hint_y] and "Enter send   / commands" not in s.text()
+        assert "choose a model, or switch to one by id" in s.text()
+        t.send("\t" * 11)
+        t.wait(lambda: draft(t) != "/models" and selected(), 2, "Home selection follows Tab below the fold")
+        assert "/models" not in s.text()
+        t.send("\x15/connect\r")
+        t.wait("● LIVE")
+        t.resize(49, 12)
+        t.wait("Ask for anything")
+        t.send("/\t")
+        t.wait(selected, 2, "visible Chat selection")
+        assert "choose a model, or switch to one…" in s.text()
+        t.send("\t" * 11)
+        t.wait(lambda: draft(t) != "/models" and selected(), 2, "Chat selection follows Tab below the fold")
+
+
 for test in (live, live_reply, no_clears, editing, resizing, streaming, flood, scrolling, stopping,
              permissions, failures, hostile, server_dies, no_orphans, model_picker, session_picker,
              markdown, diffs, hotkeys, forms, resync, small_windows, live_work, highlighting, tables,
              swarm, agents, mentions, connecting, credits, live_swarm, mcp, lsp, status, live_setup,
-             intro_scenes, intro_input, slow_intro, workspace, auto_agent, workspace_flood, subagent_preview, model_rank):
+             intro_scenes, intro_input, slow_intro, scene_rail, workspace, auto_agent, workspace_flood, subagent_preview, model_rank, responsive_menu):
     if len(sys.argv) < 4 or test.__name__ in sys.argv[3:]:
         check(test)
 print(f"{sum(results)} of {len(results)} terminal checks passed")

@@ -59,7 +59,13 @@ impl Row {
 
 /// Word-wrap text from a byte offset, which must start a line.
 pub fn wrap(text: &str, from: usize, width: usize, out: &mut Vec<(usize, usize)>) {
+    wrap_hanging(text, from, width, 0, out);
+}
+
+pub fn wrap_hanging(text: &str, from: usize, width: usize, indent: usize, out: &mut Vec<(usize, usize)>) {
     let mut start = from;
+    let mut limit = width;
+    let more = width.saturating_sub(indent).max(1);
     let mut w = 0;
     let mut space: Option<usize> = None; // last space on this line
     for (k, c) in text[from..].char_indices() {
@@ -68,18 +74,21 @@ pub fn wrap(text: &str, from: usize, width: usize, out: &mut Vec<(usize, usize)>
             out.push((start, i));
             start = i + 1;
             w = 0;
+            limit = width;
             space = None;
             continue;
         }
         let cw = ffi::width(c);
-        if w + cw > width && c == ' ' {
+        if w + cw > limit && c == ' ' {
             out.push((start, i)); // the break replaces this space
             start = i + 1;
             w = 0;
+            limit = more;
             space = None;
             continue;
         }
-        while w + cw > width && i > start {
+        while w + cw > limit && i > start {
+            limit = more;
             match space {
                 Some(s) => {
                     out.push((start, s));

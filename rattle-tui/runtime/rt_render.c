@@ -144,76 +144,137 @@ static void set_cell(int x, int y, Cell c) {
     row[x] = c;
 }
 
-static void art_cell(int x, int y, uint8_t ink, uint32_t bg, uint32_t fg) {
+static void art_cell(int x, int y, uint32_t glyph, uint32_t bg, uint32_t fg) {
     if (x < 0 || x >= W || y < 0 || y >= H) return;
     Cell c = blank(fg, bg, 0);
-    c.cp = (unsigned char)ART_GLYPHS[ink & 7];
+    c.cp = glyph;
     set_cell(x, y, c);
 }
 
-static void violet(int x, int y, uint8_t cell) {
-    if (cell < 8) return;
-    unsigned level = cell >> 3;
-    uint32_t fg = level < 6 ? 0x50366d : level < 18 ? 0xbda0ec : 0x251536;
-    art_cell(x, y, cell, VIOLET_RAMP[level], fg);
+static unsigned channel(uint32_t c, unsigned shift) { return c >> shift & 255; }
+
+static uint32_t color(uint32_t c, unsigned mul, unsigned den, unsigned add) {
+    uint32_t out = 0;
+    for (unsigned shift = 0; shift < 24; shift += 8) {
+        unsigned v = channel(c, shift) * mul / den + add;
+        out |= (v < 255 ? v : 255) << shift;
+    }
+    return out;
 }
 
-/* The homepage fit, in its source-cell coordinates. Undo the projection,
- * rotate, then restore the projection before taking the source cell. */
-void rt_galaxy(int32_t x, int32_t y, int32_t scale, int32_t angle, int32_t left, int32_t top, int32_t bottom) {
-    if (!back || scale <= 0) return;
-    const double ca = -.5877852523, sa = .8090169944, tilt = .60;
-    const double cx = 1262.0 * GALAXY_W / 2600, cy = 1722.0 * GALAXY_H / 3900;
+static unsigned char lattice(int a, int b) {
+    uint32_t n = (uint32_t)a * 73856093u ^ (uint32_t)b * 19349663u;
+    n = (n ^ (n >> 13)) * 1274126177u;
+    return ART_GLYPHS[(n ^ (n >> 16)) & 7];
+}
+
+static uint32_t source(int x, int y) {
+    return x >= 0 && x < GALAXY_W && y >= 0 && y < GALAXY_H ? GALAXY[y * GALAXY_W + x] : 0;
+}
+
+static double luminance(double x, double y) {
+    int i = (int)floor(x), j = (int)floor(y);
+    double u = x - i, v = y - j;
+    uint32_t a = source(i, j), b = source(i + 1, j), c = source(i, j + 1), d = source(i + 1, j + 1);
+    double l = 0;
+    for (unsigned s = 0; s < 24; s += 8) {
+        double m = (channel(a, s) * (1 - u) + channel(b, s) * u) * (1 - v)
+                 + (channel(c, s) * (1 - u) + channel(d, s) * u) * v;
+        if (m > l) l = m;
+    }
+    return l;
+}
+
+/* Undo the fitted ellipse projection, rotate in the disc, then sample the
+ * source colors and the disc-space glyph lattice at that same point. */
+void rt_galaxy(int32_t x, int32_t y, int32_t scale, int32_t angle, int32_t dim,
+               int32_t radius, int32_t top, int32_t bottom, int32_t right) {
+    if (!back || scale <= 0 || dim <= 0) return;
+    const double cx = GALAXY_FIT[0], cy = GALAXY_FIT[1];
+    const double ax = GALAXY_FIT[2], ay = GALAXY_FIT[3], r = GALAXY_FIT[4];
     const double cw = 683.0 / GALAXY_W, ch = 1024.0 / GALAXY_H;
     double theta = angle * .001, ct = cos(theta), st = sin(theta);
-    double step = cw * 1000 / scale;
-    double ax = (ca * (ca * ct + sa * st / tilt) - sa * (ca * st * tilt - sa * ct)) * step / cw;
-    double bx = (ca * (sa * ct - ca * st / tilt) - sa * (sa * tilt * st + ca * ct)) * 2 * step / cw;
-    double ay = (sa * (ca * ct + sa * st / tilt) + ca * (ca * st * tilt - sa * ct)) * step / ch;
-    double by = (sa * (sa * ct - ca * st / tilt) + ca * (sa * tilt * st + ca * ct)) * 2 * step / ch;
-    if (left < 0) left = 0;
+    double step = scale * .001;
+    double cell = 13.4 * fmax(.5, fmin(1, step / 9)) * fmin(1, step / 4.4);
+    double dxp = (ax * ct - ay * st / r) * step, dxq = (-ax * st - ay * ct / r) * step;
+    double dyp = (ay * ct + ax * st / r) * 2 * step, dyq = (-ay * st + ax * ct / r) * 2 * step;
     if (top < 0) top = 0;
     if (bottom > H) bottom = H;
+    if (right > W) right = W;
+    double r2 = (double)radius * radius;
     for (int sy = top; sy < bottom; sy++) {
-        double dx = left + .5 - x * .001, dy = sy + .5 - y * .001;
-        double u = cx + ax * dx + bx * dy, v = cy + ay * dx + by * dy;
-        for (int sx = left; sx < W; sx++, u += ax, v += ay) {
-            if (u >= 0 && u < GALAXY_W && v >= 0 && v < GALAXY_H)
-                violet(sx, sy, GALAXY[(int)v * GALAXY_W + (int)u]);
+        double dx = .5 - x * .001, dy = sy + .5 - y * .001;
+        double p = dxp * dx + dyp * dy, q = dxq * dx + dyq * dy;
+        double yy = 4 * dy * dy;
+        if (radius > 0 && yy >= r2) continue;
+        for (int sx = 0; sx < right; sx++, p += dxp, q += dxq) {
+            int light = dim;
+            if (radius > 0) {
+                double xx = dx + sx;
+                double d2 = xx * xx + yy;
+                if (d2 >= r2) continue;
+                if (d2 > .36 * r2) light = (int)(light * (r2 - d2) / (.64 * r2));
+            }
+            double u = (cx + p * ax - q * r * ay) / cw - .5;
+            double v = (cy + p * ay + q * r * ax) / ch - .5;
+            if (u <= -1 || u >= GALAXY_W || v <= -1 || v >= GALAXY_H) continue;
+            double l = luminance(u, v);
+            if (l < 47.369) continue; /* (34 + 221 * .03**.8), within 1/100 px intensity */
+            double k = pow((l - 34) / 221, 1.25);
+            int level = (int)lround(k * 28) * light / 1000;
+            if (!level) continue;
+            uint32_t bg = VIOLET_RAMP[level];
+            uint32_t fg = level >= 12 ? color(bg, 1, 2, 0) : color(bg, 155, 100, 6);
+            art_cell(sx, sy, lattice((int)floor(p / (cell * .8)), (int)floor(q / cell)), bg, fg);
         }
     }
 }
 
-static uint32_t shade(uint32_t c, unsigned light) {
-    return (((c >> 16) & 255) * light / 16 << 16) |
-           (((c >> 8) & 255) * light / 16 << 8) | ((c & 255) * light / 16);
+static uint32_t violet_dim(uint32_t c, unsigned light, unsigned warm) {
+    return (channel(c, 16) * warm / 1000 << 16) | (channel(c, 8) * warm / 1000 << 8) | channel(c, 0) * light / 1000;
+}
+
+static void dim_cell(int x, int y, unsigned light) {
+    Cell *c = &back[(size_t)y * W + x];
+    if (!c->bg) return;
+    unsigned warm = (unsigned)(light * sqrt(light / 1000.0));
+    c->bg = violet_dim(c->bg, light, warm);
+    c->fg = violet_dim(c->fg, light, warm);
+}
+
+/* Fall off around the copy, rather than cropping the galaxy at a column. */
+void rt_home_shade(int32_t x, int32_t y, int32_t w, int32_t h, int32_t strength) {
+    for (int sy = y - 5; sy < y + h + 5; sy++) for (int sx = x - 12; sx < x + w + 12; sx++) {
+        if (sx < 0 || sx >= W || sy < 0 || sy >= H) continue;
+        int dx = sx < x ? x - sx : sx >= x + w ? sx - (x + w - 1) : 0;
+        int dy = sy < y ? y - sy : sy >= y + h ? sy - (y + h - 1) : 0;
+        double d = hypot(dx / 12.0, dy / 5.0);
+        if (d < 1) dim_cell(sx, sy, 1000 - (unsigned)(strength * (1 - d) * (1 - d)));
+    }
+}
+
+static int on(int large, int x, int y) {
+    if (large) return (x >= 0 && x < LARGE_W && y >= 0 && y < LARGE_H && LARGE[y][x] == '#');
+    return (x >= 0 && x < SMALL_W && y >= 0 && y < SMALL_H && SMALL[y][x] == '#');
 }
 
 void rt_wordmark_shade(int32_t x, int32_t y, int32_t large, int32_t strength) {
     int w = large ? LARGE_W : SMALL_W, h = large ? LARGE_H : SMALL_H;
-    for (int sy = y - 3; sy < y + h + 3; sy++) for (int sx = x - 7; sx < x + w + 7; sx++) {
+    for (int j = -1; j <= h; j++) for (int i = -1; i <= w; i++) {
+        int sx = x + i, sy = y + j;
         if (sx < 0 || sx >= W || sy < 0 || sy >= H) continue;
-        int dx = abs(2 * (sx - x) - w + 1) - w + 4;
-        int dy = abs(2 * (sy - y) - h + 1) - h + 2;
-        int edge = (dx > 0 ? dx : 0) + (dy > 0 ? dy * 2 : 0);
-        int dim = (16 - edge) * strength / 1000;
-        if (dim <= 0) continue;
-        Cell *c = &back[(size_t)sy * W + sx];
-        if (dim >= 14) *c = blank(0, 0, 0);
-        else {
-            c->fg = shade(c->fg, 16 - dim);
-            c->bg = shade(c->bg, 16 - dim);
-        }
+        if (on(large, i - 1, j) || on(large, i + 1, j) || on(large, i, j - 1) || on(large, i, j + 1))
+            dim_cell(sx, sy, 1000 - strength);
     }
 }
 
 void rt_wordmark(int32_t x, int32_t y, int32_t large, int32_t from_x, int32_t from_y, int32_t flight) {
-    const uint8_t *mask = large ? LARGE : SMALL;
     int w = large ? LARGE_W : SMALL_W, h = large ? LARGE_H : SMALL_H;
     for (int j = 0; j < h; j++) for (int i = 0; i < w; i++) {
-        uint8_t cell = mask[j * w + i];
-        if (!cell) continue;
-        int sx = x + i, sy = y + j, level = cell >> 3;
+        if (!on(large, i, j)) continue;
+        int sx = x + i, sy = y + j, level = 150 - j * 11;
+        if (!on(large, i, j - 1) || !on(large, i - 1, j)) level += 35;
+        if (!on(large, i, j + 1) || !on(large, i + 1, j)) level -= 50;
         if (flight < 1200) {
             double p = (flight - ((i * 17 + j * 61) % 300)) / 690.0;
             if (p <= 0) continue;
@@ -222,31 +283,36 @@ void rt_wordmark(int32_t x, int32_t y, int32_t large, int32_t from_x, int32_t fr
                 double arc = sin(p * 3.14159265);
                 sx = lround(from_x + (sx - from_x) * q + arc * (j - h / 2) * 1.8);
                 sy = lround(from_y + (sy - from_y) * q + arc * (8 - (i % 17)) * .6);
-                level = 4 + (int)((level - 4) * q);
+                level = 45 + (int)((level - 45) * q);
             }
             int beam = (flight - 758) * (w + 26) / 244 - 14;
             int d = abs(i + j - beam);
-            if (d < 6) level += (7 - d) / 2;
-            if (level > 12) level = 12;
+            if (d < 6) level += (7 - d) * 5;
         }
-        art_cell(sx, sy, cell, GOLD_RAMP[level], level < 6 ? 0xe0ab58 : 0x36200e);
+        level = level < 0 ? 0 : level > 200 ? 200 : level;
+        int a = level / 50, t = level % 50, b = a < 4 ? a + 1 : a;
+        uint32_t bg = 0;
+        for (unsigned shift = 0; shift < 24; shift += 8)
+            bg |= ((channel(GOLD_RAMP[a], shift) * (50 - t) + channel(GOLD_RAMP[b], shift) * t) / 50) << shift;
+        art_cell(sx, sy, lattice(i, j), bg, color(bg, 62, 100, 0));
     }
 }
 
 void rt_emblem(int32_t x, int32_t y, int32_t n, int32_t trail) {
-    static const uint8_t core[] = {0, 22, 26, 28, 23, 14, 6, 3};
-    if (n < 0) n = 0;
-    if (n > 8) n = 8;
+    static const uint8_t tail[] = {27, 21, 15, 9, 4};
+    static const uint8_t edge[] = {12, 14, 15, 14, 13, 12, 11, 10, 8, 7, 6, 5, 3, 1};
     if (trail >= 2 && trail <= 6) {
-        int a = trail + 1;
-        violet(x, y, core[a] * 8 + (GALAXY[25 * GALAXY_W + 20 + a] & 7));
+        uint32_t bg = VIOLET_RAMP[tail[trail - 2]];
+        art_cell(x, y, lattice(x, y), bg, color(bg, 1, 2, 0));
         return;
     }
+    if (n > (trail ? 5 : 14)) n = trail ? 5 : 14;
     for (int i = 0; i < n; i++) {
-        int a = trail ? (3 + (n > 5 ? 5 : n) - 1 - i) : i;
-        if (a < 0) a = 0;
-        uint8_t cell = GALAXY[25 * GALAXY_W + 20 + a];
-        violet(x + i, y, core[a] * 8 + (cell & 7));
+        unsigned l = trail ? tail[n - i - 1] : edge[i];
+        uint32_t bg = VIOLET_RAMP[l];
+        if (!trail && i >= 12) art_cell(x + i, y, 0x2500, bg, 0x8e703e);
+        else art_cell(x + i, y, lattice(x + i, y), bg,
+                      !trail ? color(bg, 150, 100, 12) : l >= 12 ? color(bg, 1, 2, 0) : color(bg, 155, 100, 6));
     }
 }
 

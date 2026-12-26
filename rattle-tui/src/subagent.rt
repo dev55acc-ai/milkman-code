@@ -7,6 +7,7 @@ use crate::theme;
 pub enum Status {
     Running,
     Idle,
+    Done,
     Failed,
 }
 
@@ -39,9 +40,12 @@ impl Swarm {
     }
 
     /// Add a subagent, or update the one that is here. Returns whether it is new.
-    pub fn add(&mut self, agent: Agent) -> bool {
+    pub fn add(&mut self, mut agent: Agent) -> bool {
         match self.agents.iter_mut().find(|a| a.id == agent.id) {
             Some(old) => {
+                if agent.status == Status::Idle && (old.status == Status::Done || old.status == Status::Failed) {
+                    agent.status = old.status;
+                }
                 *old = agent;
                 false
             }
@@ -140,6 +144,7 @@ fn item(id: &str, name: String, title: &str, status: Status, current: &str) -> I
     let (detail, tone) = match status {
         Status::Running => ("● running", theme::GREEN),
         Status::Idle => ("○ idle", theme::DIM),
+        Status::Done => ("✓ done", theme::GREEN),
         Status::Failed => ("✗ error", theme::RED),
     };
     Item { value: id.to_string(), name, about: title.replace('\n', " "), detail: detail.to_string(), tone, here: id == current }

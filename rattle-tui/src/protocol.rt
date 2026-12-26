@@ -645,7 +645,7 @@ pub fn agents(j: &Json) -> Vec<Agent> {
     while i < j.count("data") {
         let at = format!("data.{}", i);
         let busy = number(j, &format!("{}.time.busy", at), 1);
-        let failed = j.text(&format!("{}.outcome", at)) == "failed";
+        let outcome = j.text(&format!("{}.outcome", at));
         out.push((number(j, &format!("{}.time.created", at), 1), Agent {
             id: j.text(&format!("{}.id", at)),
             parent: j.text(&format!("{}.parentID", at)),
@@ -653,8 +653,10 @@ pub fn agents(j: &Json) -> Vec<Agent> {
             title: j.text(&format!("{}.title", at)),
             status: if busy > 0 && busy >= number(j, &format!("{}.time.idle", at), 1) {
                 Status::Running
-            } else if failed {
+            } else if outcome == "failed" {
                 Status::Failed
+            } else if outcome == "succeeded" {
+                Status::Done
             } else {
                 Status::Idle
             },
