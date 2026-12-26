@@ -16,12 +16,23 @@ use crate::protocol;
 use crate::protocol::{Call, Update};
 use crate::secret;
 use crate::secret::KeyBox;
+use crate::services;
+use crate::services::{Fetch, Language, Mcp, Plugins};
+use crate::status;
 use crate::subagent::{Status, Swarm};
 use crate::viewport::{Entry, Kind, Viewport};
 
 const FRAME_MS: i64 = 33;
 const ESC_MS: i64 = 40;
 const PASTE_MS: i64 = 1000;
+const NO_MCP: &str = "No MCP servers are set up for this folder.
+
+Add one from a shell:
+    milkman mcp add NAME -- COMMAND ARGS
+or by hand in opencode.json, here or in ~/.config/opencode:
+    { \"mcp\": { \"servers\": { \"NAME\": { \"type\": \"local\", \"command\": [\"COMMAND\"] } } } }";
+const NO_LSP: &str = "No language servers are set up in opencode.json.";
+const LSP_IDLE: &str = "The MilkMan server reads these settings but can't run language servers yet, so there are no errors or warnings to show.";
 const ARM_MS: i64 = 350; // so a key meant for the prompt can't answer a new question
 
 #[derive(Clone, Copy, PartialEq)]
@@ -58,15 +69,22 @@ pub struct App {
     pub mentions: Mentions,
     pub agent: String, // empty until the server names it
     pub swarm: Swarm,
+    pub mcp: Mcp,
+    pub languages: Option<Vec<Language>>, // None until they are asked for
+    pub plugins: Option<Plugins>,
+    pub providers: Option<Vec<String>>,
+    pub version: String,
+    pub pid: i64,
+    pub url: String,
+    pub folder: String,
+    fetches: [Fetch; 3], // config, plugins, providers
     main_uses: (String, String), // model and agent of the main session while a subagent's shows
     armed_at: i64,   // when the keys of the current question start to work
     next_ask: bool, // it followed another one
-    folder: String,
     load: i64, // number of the latest session load
     pages: Vec<Entry>, // history that has arrived so far
     resync: bool, // the load only fills gaps
     options: Options,
-    version: String,
     keys: Decoder,
     calls: Vec<(i32, Call)>,
     waiting: Vec<String>, // prompts typed before the session existed
@@ -102,15 +120,22 @@ pub fn run(options: Options) -> bool {
         mentions: Mentions::new(),
         agent: String::new(),
         swarm: Swarm::new(""),
+        mcp: Mcp::new(),
+        languages: None,
+        plugins: None,
+        providers: None,
+        version: String::new(),
+        pid: 0,
+        url: String::new(),
+        folder: String::new(),
+        fetches: [Fetch::new(), Fetch::new(), Fetch::new()],
         main_uses: (String::new(), String::new()),
         armed_at: 0,
         next_ask: false,
-        folder: String::new(),
         load: 0,
         pages: Vec::new(),
         resync: false,
         options,
-        version: String::new(),
         keys: Decoder::new(),
         calls: Vec::new(),
         waiting: Vec::new(),
@@ -171,6 +196,7 @@ impl App {
             // Echo typing at once. Everything else shares the frame rate, so a
             // burst of tokens costs one redraw.
             if echo || (moving || self.dirty) && now - drawn >= FRAME_MS {
+                self.refresh_status();
                 layout::draw(self, now);
                 drawn = now;
                 self.dirty = false;
@@ -256,6 +282,8 @@ impl App {
         self.settle();
         self.asks.clear();
         self.forms.clear();
+        self.mcp.servers.clear();
+        self.refresh_mcp();
         self.error(&format!("{}\nType /connect to start it again.", why.trim()));
     }
 
@@ -458,6 +486,19 @@ impl App {
                     self.call(protocol::create_session(&self.model, &self.agent), Call::Create);
                 } else {
                     self.sync(true);
+                    self.ask_mcp();
+                }
+                return;
+            }
+            Update::McpChanged => {
+                self.ask_mcp();
+                return;
+            }
+            Update::SetupChanged => {
+                match self.modal.as_ref().map(|m| m.pick) {
+                    Some(Pick::Lsp) => self.ask_setup(0),
+                    Some(Pick::Status) => self.ask_status(),
+                    _ => {}
                 }
                 return;
             }
@@ -561,7 +602,10 @@ impl App {
         match call {
             Call::Info => {
                 if ok {
-                    self.version = Json::parse(body).text("version");
+                    let j = Json::parse(body);
+                    self.version = j.text("version");
+                    self.pid = j.num("pid", 1).unwrap_or(0);
+                    self.url = j.text("urls.0");
                 }
             }
             Call::Create => {
@@ -581,6 +625,7 @@ impl App {
                 if self.model.is_empty() {
                     self.call(protocol::default_model(), Call::DefaultModel);
                 }
+                self.ask_mcp();
                 let waiting = std::mem::take(&mut self.waiting);
                 for text in waiting {
                     self.send(text);
@@ -665,6 +710,65 @@ impl App {
                 } else {
                     // Any other message could quote the request, and so the key.
                     self.error(&format!("Your key for {} wasn't saved: the server answered HTTP {}.", provider, status));
+                }
+            }
+            Call::Mcp => {
+                let stale = self.mcp.fetch.done();
+                if ok {
+                    self.mcp.servers = protocol::mcp_servers(&Json::parse(body));
+                    self.refresh_mcp();
+                } else if let Some(m) = &mut self.modal {
+                    if m.pick == Pick::Mcp {
+                        m.tell(&format!("Couldn't list MCP servers: {}.", why));
+                    }
+                }
+                if stale {
+                    self.ask_mcp();
+                }
+            }
+            Call::McpToggle { name, connect } => {
+                self.mcp.toggled(&name);
+                self.refresh_mcp();
+                if !ok {
+                    let verb = if connect { "connect" } else { "disconnect" };
+                    let text = format!("Couldn't {} {}: {}.", verb, name, why);
+                    match &mut self.modal {
+                        Some(m) if m.pick == Pick::Mcp => m.tell(&text),
+                        _ => self.error(&text),
+                    }
+                }
+                self.ask_mcp();
+            }
+            Call::Config => {
+                let stale = self.fetches[0].done();
+                if ok {
+                    self.languages = Some(protocol::languages(&Json::parse(body)));
+                    self.refresh_languages();
+                } else if let Some(m) = &mut self.modal {
+                    if m.pick == Pick::Lsp {
+                        m.tell(&format!("Couldn't read the config: {}.", why));
+                    }
+                }
+                if stale {
+                    self.ask_setup(0);
+                }
+            }
+            Call::Plugins => {
+                let stale = self.fetches[1].done();
+                if ok {
+                    self.plugins = Some(protocol::plugin_counts(&Json::parse(body)));
+                }
+                if stale {
+                    self.ask_setup(1);
+                }
+            }
+            Call::ProviderNames => {
+                let stale = self.fetches[2].done();
+                if ok {
+                    self.providers = Some(protocol::enabled_providers(&Json::parse(body)));
+                }
+                if stale {
+                    self.ask_setup(2);
                 }
             }
             Call::Sessions => {
@@ -835,8 +939,94 @@ impl App {
     fn refresh_swarm(&mut self) {
         if let Some(m) = &mut self.modal {
             if m.pick == Pick::Swarm {
-                m.refresh(self.swarm.items(&self.session));
+                m.refresh(self.swarm.items(&self.session), "");
             }
+        }
+    }
+
+    fn ask_mcp(&mut self) {
+        if self.mcp.fetch.start() {
+            self.call(protocol::mcp(), Call::Mcp);
+        }
+    }
+
+    /// Ask for the config (0), the plugins (1) or the providers (2).
+    fn ask_setup(&mut self, which: usize) {
+        if self.fetches[which].start() {
+            match which {
+                0 => self.call(protocol::config(), Call::Config),
+                1 => self.call(protocol::plugins(), Call::Plugins),
+                _ => self.call(protocol::provider_names(), Call::ProviderNames),
+            }
+        }
+    }
+
+    fn ask_status(&mut self) {
+        self.ask_mcp();
+        self.ask_setup(0);
+        self.ask_setup(1);
+        self.ask_setup(2);
+    }
+
+    fn refresh_mcp(&mut self) {
+        if let Some(m) = &mut self.modal {
+            if m.pick == Pick::Mcp {
+                m.refresh(self.mcp.items(), NO_MCP);
+            }
+        }
+    }
+
+    fn refresh_languages(&mut self) {
+        if let (Some(m), Some(list)) = (&mut self.modal, &self.languages) {
+            if m.pick == Pick::Lsp {
+                m.refresh(services::language_items(list), NO_LSP);
+                m.tell(LSP_IDLE);
+            }
+        }
+    }
+
+    /// Its rows come from all over the state, so they are read again for each frame.
+    fn refresh_status(&mut self) {
+        if self.modal.as_ref().map(|m| m.pick) == Some(Pick::Status) {
+            let items = status::items(self);
+            if let Some(m) = &mut self.modal {
+                m.refresh(items, "");
+            }
+        }
+    }
+
+    /// Open one of the panels, or ask for its state again when r is pressed there.
+    fn open_panel(&mut self, pick: Pick, filter: &str) {
+        self.modal = Some(Modal::new(pick, filter));
+        self.ask_panel(pick);
+    }
+
+    fn ask_panel(&mut self, pick: Pick) {
+        if self.conn == Conn::Offline {
+            if let Some(m) = &mut self.modal {
+                if pick != Pick::Status {
+                    m.fill(Vec::new(), "Not connected. Close this and type /connect.");
+                }
+            }
+            return;
+        }
+        match pick {
+            Pick::Mcp => {
+                if !self.mcp.servers.is_empty() {
+                    self.refresh_mcp();
+                }
+                self.ask_mcp();
+            }
+            Pick::Lsp => self.ask_setup(0),
+            _ => self.ask_status(),
+        }
+    }
+
+    fn toggle_mcp(&mut self, name: &str) {
+        if let Some(connect) = self.mcp.toggle(name) {
+            self.refresh_mcp();
+            let call = Call::McpToggle { name: name.to_string(), connect };
+            self.call(protocol::mcp_toggle(name, connect), call);
         }
     }
 
@@ -913,6 +1103,9 @@ impl App {
             Pick::Agents => self.set_agent(&value),
             Pick::Swarm => self.visit(&value),
             Pick::Keys => self.keybox = Some(KeyBox::new(&value)),
+            Pick::Mcp | Pick::Lsp => {}
+            Pick::Status if value == "/swarm" => self.open_swarm(),
+            Pick::Status => self.command(&value),
             Pick::Sessions => {
                 if value != self.session {
                     self.switch(&value);
@@ -950,7 +1143,15 @@ impl App {
             match m.key(key) {
                 modal::Act::Stay => {}
                 modal::Act::Close => self.modal = None,
+                modal::Act::Refresh => self.ask_panel(pick),
                 modal::Act::Choose(value) => {
+                    if pick == Pick::Mcp {
+                        self.toggle_mcp(&value);
+                        return None;
+                    }
+                    if pick == Pick::Lsp || pick == Pick::Status && !value.starts_with('/') {
+                        return None; // nothing behind this row
+                    }
                     self.modal = None;
                     self.choose(pick, value);
                 }
@@ -1153,6 +1354,9 @@ impl App {
                     self.open_swarm();
                 }
             }
+            "/mcp" => self.open_panel(Pick::Mcp, rest),
+            "/lsp" => self.open_panel(Pick::Lsp, rest),
+            "/status" => self.open_panel(Pick::Status, rest),
             "/new" => {
                 if self.conn != Conn::Live {
                     self.notice("Not connected, so there is no new session yet.");

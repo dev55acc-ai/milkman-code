@@ -14,6 +14,16 @@ pub enum Pick {
     Agents,
     Swarm,
     Keys,
+    Mcp,
+    Lsp,
+    Status,
+}
+
+impl Pick {
+    /// Panels show live state and stay open. The rest are for choosing one thing.
+    fn panel(self) -> bool {
+        self == Pick::Mcp || self == Pick::Lsp || self == Pick::Status
+    }
 }
 
 pub struct Item {
@@ -29,6 +39,7 @@ pub enum Act {
     Stay,
     Close,
     Choose(String),
+    Refresh,
 }
 
 pub struct Modal {
@@ -41,10 +52,30 @@ pub struct Modal {
     top: usize,
     page: usize,
     note: String, // shown when the list is empty
+    foot: String, // below the list
+    typing: bool, // letters go to the filter, even those that are hotkeys
 }
 
 const MAX_W: usize = 100;
 const MAX_H: usize = 24;
+const TAIL: usize = 2; // rows for details below a panel's list
+
+/// Cut text after the last word that fits in width columns.
+fn split(text: &str, width: usize) -> (&str, &str) {
+    let mut used = 0;
+    let mut space = 0;
+    for (i, c) in text.char_indices() {
+        used += ffi::width(c);
+        if used > width {
+            let at = if space > 0 { space } else { i };
+            return (&text[..at], text[at..].trim_start());
+        }
+        if c == ' ' {
+            space = i;
+        }
+    }
+    (text, "")
+}
 
 impl Modal {
     pub fn new(pick: Pick, filter: &str) -> Modal {
@@ -60,6 +91,8 @@ impl Modal {
             top: 0,
             page: 10,
             note: String::from("Loading…"),
+            foot: String::new(),
+            typing: !filter.is_empty(),
         }
     }
 
@@ -80,15 +113,20 @@ impl Modal {
         }
     }
 
+    /// A line or two below the list.
+    pub fn tell(&mut self, text: &str) {
+        self.foot = text.replace('\n', " ");
+    }
+
     pub fn is_empty(&self) -> bool {
         self.items.is_empty()
     }
 
     /// Show newer items, and stay on the same one.
-    pub fn refresh(&mut self, items: Vec<Item>) {
+    pub fn refresh(&mut self, items: Vec<Item>, empty: &str) {
         let on = self.shown.get(self.at).map(|i| self.items[*i].value.clone());
         let top = self.top;
-        self.fill(items, "");
+        self.fill(items, empty);
         if let Some(i) = self.shown.iter().position(|i| Some(&self.items[*i].value) == on.as_ref()) {
             self.at = i;
         }
@@ -119,6 +157,18 @@ impl Modal {
 
     pub fn key(&mut self, key: Key) -> Act {
         let before = self.filter.text.len();
+        if self.pick == Pick::Mcp {
+            self.foot.clear();
+        }
+        let key = match key {
+            Key::Char(' ') if self.pick == Pick::Mcp => Key::Enter,
+            Key::Char('r') if self.pick.panel() && !self.typing => return Act::Refresh,
+            Key::Char('/') if self.pick.panel() && !self.typing => {
+                self.typing = true;
+                return Act::Stay;
+            }
+            key => key,
+        };
         match key {
             Key::Esc | Key::Interrupt | Key::Eof => return Act::Close,
             Key::Enter => {
@@ -151,6 +201,7 @@ impl Modal {
         }
         // Every edit changes the length, since typing only inserts.
         if self.filter.text.len() != before {
+            self.typing = !self.filter.text.is_empty();
             self.refilter();
         }
         Act::Stay
@@ -161,9 +212,15 @@ impl Modal {
         let w = if cols > MAX_W + 4 { MAX_W } else if cols > 24 { cols - 4 } else { cols };
         // A short list that doesn't grow gets a box of its own size.
         let most = match self.pick {
-            Pick::Swarm | Pick::Agents if self.items.len() + 5 < MAX_H => self.items.len() + 5,
+            Pick::Swarm | Pick::Agents => self.items.len() + 5,
+            Pick::Mcp | Pick::Lsp => {
+                let n = if self.items.is_empty() { self.note.split('\n').count() } else { self.items.len() };
+                n + 5 + TAIL
+            }
+            Pick::Status => self.items.len() + 5,
             _ => MAX_H,
         };
+        let most = if most > MAX_H { MAX_H } else { most };
         let h = if room > most { most } else { room };
         if h < 5 || w < 12 {
             return None;
@@ -171,7 +228,8 @@ impl Modal {
         let x = (cols - w) / 2;
         let y = y + (room - h) / 2;
         let inner = w - 4;
-        let list = h - 4; // borders, the filter and the footer
+        let tail = if h > 4 + TAIL && (self.pick == Pick::Mcp || self.pick == Pick::Lsp) { TAIL } else { 0 };
+        let list = h - 4 - tail; // borders, the filter and the footer
         self.page = if list > 1 { list - 1 } else { 1 };
         if self.at < self.top {
             self.top = self.at;
@@ -187,6 +245,9 @@ impl Modal {
             Pick::Agents => " Agents ",
             Pick::Swarm => " Swarm ",
             Pick::Keys => " Add a key for ",
+            Pick::Mcp => " MCP servers ",
+            Pick::Lsp => " Language servers ",
+            Pick::Status => " Status ",
         };
         let edge = "─".repeat(w - 2);
         if x > 0 {
@@ -217,7 +278,8 @@ impl Modal {
         ffi::put(x + 2, y + 1, ">", theme::GOLD, bg, theme::BOLD, 1);
         let room = inner - 2;
         if self.filter.text.is_empty() {
-            ffi::put(x + 4, y + 1, "Type to filter", theme::DIM, bg, theme::PLAIN, room);
+            let hint = if self.pick.panel() && !self.typing { "Type to filter, or / first" } else { "Type to filter" };
+            ffi::put(x + 4, y + 1, hint, theme::DIM, bg, theme::PLAIN, room);
         } else {
             ffi::put(x + 4, y + 1, &self.filter.text, theme::TEXT, bg, theme::PLAIN, room);
         }
@@ -226,7 +288,11 @@ impl Modal {
 
         if self.shown.is_empty() {
             let note = if self.items.is_empty() { self.note.clone() } else { String::from("Nothing matches.") };
-            ffi::put(x + 2, y + 2, &clip(&note, inner), theme::DIM, bg, theme::PLAIN, inner);
+            for (i, text) in note.split('\n').enumerate() {
+                if i < list {
+                    ffi::put(x + 2, y + 2 + i, &clip(text, inner), theme::DIM, bg, theme::PLAIN, inner);
+                }
+            }
         }
         let mut i = 0;
         while i < list && self.top + i < self.shown.len() {
@@ -235,7 +301,29 @@ impl Modal {
             i += 1;
         }
 
-        ffi::put(x + 2, y + h - 2, if self.pick == Pick::Swarm { "↑↓ move  Enter open its transcript  Esc close" } else { "↑↓ move  Enter choose  Esc close" }, theme::DIM, bg, theme::PLAIN, inner);
+        if tail > 0 {
+            // What the row has no room for, such as a long error.
+            let mut text = self.foot.clone();
+            let mut color = if self.pick == Pick::Mcp { theme::RED } else { theme::GOLD };
+            if text.is_empty() {
+                if let Some(i) = self.shown.get(self.at) {
+                    text = self.items[*i].about.clone();
+                    color = theme::LILAC;
+                }
+            }
+            let (first, rest) = split(&text, inner);
+            ffi::put(x + 2, y + h - 2 - tail, first, color, bg, theme::PLAIN, inner);
+            ffi::put(x + 2, y + h - 1 - tail, &clip(rest, inner), color, bg, theme::PLAIN, inner);
+        }
+        let help = match self.pick {
+            Pick::Swarm => "↑↓ move  Enter open its transcript  Esc close",
+            Pick::Mcp if self.items.is_empty() => "r refresh  Esc close",
+            Pick::Mcp => "↑↓ move  Enter or Space connect/disconnect  r refresh  Esc close",
+            Pick::Lsp => "↑↓ move  r refresh  Esc close",
+            Pick::Status => "↑↓ move  Enter open  r refresh  Esc close",
+            _ => "↑↓ move  Enter choose  Esc close",
+        };
+        ffi::put(x + 2, y + h - 2, &clip(help, inner), theme::DIM, bg, theme::PLAIN, inner);
         Some(cursor)
     }
 }

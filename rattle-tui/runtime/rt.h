@@ -70,6 +70,8 @@ int64_t rt_json_parse(const uint8_t *text, size_t len);                        /
 void rt_json_free(int64_t doc);                                                /* FFI */
 int64_t rt_json_str(int64_t doc, const uint8_t *path, size_t plen,
                     uint8_t *out, size_t cap);                                 /* FFI */
+int64_t rt_json_key(int64_t doc, const uint8_t *path, size_t plen,
+                    uint8_t *out, size_t cap);                                 /* FFI */
 int64_t rt_json_raw(int64_t doc, const uint8_t *path, size_t plen,
                     uint8_t *out, size_t cap);                                 /* FFI */
 int64_t rt_json_count(int64_t doc, const uint8_t *path, size_t plen);          /* FFI */
