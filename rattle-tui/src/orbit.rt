@@ -1,0 +1,82 @@
+//! The six-line mark shown on an empty transcript: two electrons on crossed
+//! orbits, each leaving a phosphor trail that fades.
+
+use crate::ffi;
+use crate::theme;
+
+pub const W: usize = 41;
+pub const H: usize = 6;
+const TRAIL: usize = 170; // of 256 steps in a turn
+const SHADES: usize = 10; // few steps, so most cells stay the same between frames
+
+const SIN: [i32; 64] = [
+    0, 98, 195, 290, 383, 471, 556, 634, 707, 773, 831, 882, 924, 957, 981, 995,
+    1000, 995, 981, 957, 924, 882, 831, 773, 707, 634, 556, 471, 383, 290, 195, 98,
+    0, -98, -195, -290, -383, -471, -556, -634, -707, -773, -831, -882, -924, -957, -981, -995,
+    -1000, -995, -981, -957, -924, -882, -831, -773, -707, -634, -556, -471, -383, -290, -195, -98,
+];
+
+/// Sine of t/256 of a turn, in thousandths.
+fn sin(t: usize) -> i32 {
+    let i = t / 4;
+    let part = (t % 4) as i32;
+    (SIN[i % 64] * (4 - part) + SIN[(i + 1) % 64] * part) / 4
+}
+
+/// Cell of an electron at angle t. tilt is 1 or -1. Rows span less than columns,
+/// since a terminal cell is about twice as tall as it is wide.
+fn place(t: usize, tilt: i32) -> (usize, usize) {
+    let u = sin(t + 64);
+    let v = sin(t);
+    let x = 20_000 + 19 * u;
+    let y = 2_500 + tilt * u * 9 / 10 + v * 2;
+    (((x + 500) / 1000) as usize, ((y + 500) / 1000) as usize)
+}
+
+pub fn draw(x: usize, y: usize, now: i64) {
+    let mut glow = [[0u32; W]; H];
+    let mut hue = [[theme::GOLD; W]; H];
+    let head = (now / 12) as usize;
+    let mut e = 0;
+    while e < 2 {
+        let color = if e == 0 { theme::GOLD } else { theme::VIOLET };
+        let tilt = if e == 0 { 1 } else { -1 };
+        let mut k = 0;
+        while k < TRAIL {
+            let (cx, cy) = place(head + e * 100 + 256 - k, tilt);
+            let level = ((TRAIL - k) * SHADES / TRAIL + 1) as u32;
+            if cx < W && cy < H && level > glow[cy][cx] {
+                glow[cy][cx] = level;
+                hue[cy][cx] = color;
+            }
+            k += 1;
+        }
+        e += 1;
+    }
+    let max = SHADES as u32 + 1;
+    let mut row = 0;
+    while row < H {
+        let mut col = 0;
+        while col < W {
+            let level = glow[row][col];
+            if level > 0 {
+                let glyph = if level == max {
+                    "@"
+                } else if level > max * 3 / 4 {
+                    "*"
+                } else if level > max / 2 {
+                    "+"
+                } else if level > max / 4 {
+                    ":"
+                } else {
+                    "."
+                };
+                let color = theme::fade(hue[row][col], level + 1, max + 1);
+                ffi::put(x + col, y + row, glyph, color, theme::BG, theme::PLAIN, 1);
+            }
+            col += 1;
+        }
+        row += 1;
+    }
+    ffi::put(x + 17, y + 2, "MILKMAN", theme::GOLD, theme::BG, theme::BOLD, 7);
+}

@@ -1,0 +1,227 @@
+//! The OpenCode v2 API as this client uses it: request paths and bodies, and
+//! server events decoded into an enum. No other module knows the JSON's shape.
+
+use crate::ffi;
+use crate::ffi::Json;
+
+/// What a pending request was for.
+pub enum Call {
+    Info,
+    Create,
+    Prompt(String),
+    Interrupt,
+    DefaultModel,
+    Models(String),
+    SetModel(String),
+    Sessions,
+    Reply,
+}
+
+pub enum Update {
+    Connected,
+    ModelsChanged,
+    ChildCreated { id: String, parent: String },
+    Started,
+    Succeeded,
+    Failed(String),
+    Interrupted,
+    Retry(String),
+    Step { model: String },
+    Text { key: String, delta: String },
+    TextEnd { key: String, text: String },
+    Thinking { key: String, delta: String },
+    ThinkingEnd { key: String, text: String },
+    ToolNamed { key: String, name: String },
+    ToolCalled { key: String, name: String, input: String },
+    ToolDone { key: String, output: String },
+    ToolFailed { key: String, error: String },
+    Usage { cost: i64, input: i64, output: i64 },
+    Asked { id: String, action: String, what: String },
+    Answered { id: String },
+    Other,
+}
+
+pub struct Incoming {
+    pub session: String,
+    pub update: Update,
+}
+
+pub fn decode(frame: &[u8]) -> Incoming {
+    let j = Json::parse(frame);
+    let kind = j.text("type");
+    let update = match kind.as_str() {
+        "server.connected" => Update::Connected,
+        "model.updated" => Update::ModelsChanged,
+        "session.created" => Update::ChildCreated { id: j.text("data.sessionID"), parent: j.text("data.parentID") },
+        "session.execution.started" => Update::Started,
+        "session.execution.succeeded" => Update::Succeeded,
+        "session.execution.failed" => Update::Failed(j.text("data.error.message")),
+        "session.execution.interrupted" => Update::Interrupted,
+        "session.retry.scheduled" => Update::Retry(j.text("data.error.message")),
+        "session.step.started" => Update::Step { model: model_of(&j, "data.model") },
+        "session.text.delta" => Update::Text { key: part(&j, "text"), delta: j.text("data.delta") },
+        "session.text.ended" => Update::TextEnd { key: part(&j, "text"), text: j.text("data.text") },
+        "session.reasoning.delta" => Update::Thinking { key: part(&j, "think"), delta: j.text("data.delta") },
+        "session.reasoning.ended" => Update::ThinkingEnd { key: part(&j, "think"), text: j.text("data.text") },
+        "session.tool.input.started" => Update::ToolNamed { key: j.text("data.id"), name: j.text("data.name") },
+        "session.tool.called" => {
+            Update::ToolCalled { key: j.text("data.id"), name: j.text("data.name"), input: tool_input(&j) }
+        }
+        "session.tool.success" => Update::ToolDone { key: j.text("data.id"), output: j.text("data.content.0.text") },
+        "session.tool.failed" => Update::ToolFailed { key: j.text("data.id"), error: j.text("data.error.message") },
+        "session.usage.updated" => Update::Usage {
+            cost: number(&j, "data.cost", 1_000_000),
+            input: number(&j, "data.tokens.input", 1)
+                + number(&j, "data.tokens.cache.read", 1)
+                + number(&j, "data.tokens.cache.write", 1),
+            output: number(&j, "data.tokens.output", 1) + number(&j, "data.tokens.reasoning", 1),
+        },
+        "permission.asked" => Update::Asked {
+            id: j.text("data.id"),
+            action: j.text("data.action"),
+            what: j.text("data.resources.0"),
+        },
+        "permission.replied" => Update::Answered { id: j.text("data.requestID") },
+        _ => Update::Other,
+    };
+    Incoming { session: j.text("data.sessionID"), update }
+}
+
+fn number(j: &Json, path: &str, scale: i64) -> i64 {
+    j.num(path, scale).unwrap_or(0)
+}
+
+/// A message can hold several text parts, so its id alone isn't a key.
+fn part(j: &Json, kind: &str) -> String {
+    format!("{}:{}:{}", kind, j.text("data.assistantMessageID"), number(j, "data.ordinal", 1))
+}
+
+pub fn model_of(j: &Json, path: &str) -> String {
+    let id = j.text(&format!("{}.id", path));
+    if id.is_empty() {
+        return id;
+    }
+    format!("{}/{}", j.text(&format!("{}.providerID", path)), id)
+}
+
+/// The one input field worth showing, or the start of the raw JSON.
+fn tool_input(j: &Json) -> String {
+    let fields = ["command", "filePath", "path", "pattern", "url", "query", "description"];
+    let mut shown = String::new();
+    for f in fields.iter() {
+        if let Some(v) = j.str(&format!("data.input.{}", f)) {
+            shown = v;
+            break;
+        }
+    }
+    if shown.is_empty() {
+        shown = j.raw("data.input");
+    }
+    let mut out = String::new();
+    let mut n = 0;
+    for c in shown.chars() {
+        if n == 200 {
+            out.push('…');
+            break;
+        }
+        out.push(if c == '\n' { ' ' } else { c });
+        n += 1;
+    }
+    out
+}
+
+/// The message in an error reply, or the status when it has none.
+pub fn failure(status: i32, body: &[u8]) -> String {
+    if status < 0 {
+        return format!("no answer from the server ({})", errno(-status));
+    }
+    let j = Json::parse(body);
+    if let Some(m) = j.str("message") {
+        return m;
+    }
+    if let Some(m) = j.str("error.message") {
+        return m;
+    }
+    if status == 401 {
+        return String::from("the server rejected the password");
+    }
+    format!("the server answered HTTP {}", status)
+}
+
+pub fn errno(e: i32) -> String {
+    match e {
+        13 => String::from("only loopback addresses are allowed"),
+        22 => String::from("not a valid http://host:port address"),
+        24 => String::from("too many requests at once"),
+        71 => String::from("malformed reply"),
+        93 => String::from("only http:// addresses are supported"),
+        104 => String::from("connection closed"),
+        107 => String::from("not connected"),
+        110 => String::from("timed out"),
+        111 => String::from("connection refused"),
+        _ => format!("error {}", e),
+    }
+}
+
+pub fn quote(text: &str) -> String {
+    let mut out = String::from("\"");
+    for c in text.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            _ => {
+                if (c as u32) >= 32 {
+                    out.push(c);
+                }
+            }
+        }
+    }
+    out.push('"');
+    out
+}
+
+pub fn info() -> i32 {
+    ffi::http("GET", "/api/info", "")
+}
+
+pub fn events() -> i32 {
+    ffi::sse_open("/api/event")
+}
+
+pub fn create_session() -> i32 {
+    ffi::http("POST", "/api/session", "{}")
+}
+
+pub fn sessions() -> i32 {
+    ffi::http("GET", "/api/session", "")
+}
+
+pub fn models() -> i32 {
+    ffi::http("GET", "/api/model", "")
+}
+
+pub fn default_model() -> i32 {
+    ffi::http("GET", "/api/model/default", "")
+}
+
+pub fn prompt(session: &str, text: &str) -> i32 {
+    ffi::http("POST", &format!("/api/session/{}/prompt", session), &format!("{{\"text\":{}}}", quote(text)))
+}
+
+pub fn interrupt(session: &str) -> i32 {
+    ffi::http("POST", &format!("/api/session/{}/interrupt", session), "{}")
+}
+
+/// Model ids may contain slashes. The provider is the part before the first one.
+pub fn set_model(session: &str, provider: &str, id: &str) -> i32 {
+    let body = format!("{{\"model\":{{\"id\":{},\"providerID\":{}}}}}", quote(id), quote(provider));
+    ffi::http("POST", &format!("/api/session/{}/model", session), &body)
+}
+
+pub fn answer(session: &str, request: &str, decision: &str) -> i32 {
+    let path = format!("/api/session/{}/permission/{}/reply", session, request);
+    ffi::http("POST", &path, &format!("{{\"decision\":{}}}", quote(decision)))
+}

@@ -1,0 +1,185 @@
+//! Draws one frame from the app's state. Drawing goes to the back buffer, and the
+//! renderer sends only what changed.
+
+use crate::app::{App, Conn};
+use crate::ffi;
+use crate::input;
+use crate::orbit;
+use crate::theme;
+use crate::viewport;
+
+const MAX_INPUT_ROWS: usize = 6;
+const PROMPT_X: usize = 3;
+
+/// Row positions for a screen size. Rules give way first on a short screen.
+pub struct Rows {
+    pub body: usize,
+    pub body_h: usize,
+    pub input: usize,
+    pub input_h: usize,
+    pub rules: bool,
+}
+
+pub fn input_width(cols: usize) -> usize {
+    if cols > PROMPT_X + 2 { cols - PROMPT_X - 1 } else { 1 }
+}
+
+pub fn rows(rows: usize, input_lines: usize) -> Rows {
+    let rules = rows >= 9;
+    let fixed = if rules { 4 } else { 2 };
+    let room = if rows > fixed + 1 { rows - fixed - 1 } else { 1 };
+    let mut input_h = if input_lines > MAX_INPUT_ROWS { MAX_INPUT_ROWS } else { input_lines };
+    if input_h > room {
+        input_h = room;
+    }
+    let body = if rules { 2 } else { 1 };
+    let body_h = if rows > fixed + input_h { rows - fixed - input_h } else { 0 };
+    Rows { body, body_h, input: body + body_h + if rules { 1 } else { 0 }, input_h, rules }
+}
+
+pub fn draw(app: &mut App, now: i64) {
+    let cols = app.cols;
+    let lines = app.input.lines(input_width(cols));
+    let r = rows(app.rows, lines.len());
+    app.view.resize(cols, r.body_h);
+    ffi::screen_clear(theme::BG);
+
+    header(app, now);
+    if r.rules {
+        rule(1, cols);
+        rule(r.input - 1, cols);
+    }
+    if app.view.is_empty() {
+        empty(app, &r, now);
+    } else {
+        app.view.draw(r.body, now);
+    }
+    menu(app, &r);
+    let cursor = composer(app, &r, &lines);
+    status(app, now);
+    ffi::present(cursor);
+}
+
+fn rule(y: usize, cols: usize) {
+    ffi::put(0, y, &"─".repeat(cols), theme::RULE, theme::BG, theme::PLAIN, cols);
+}
+
+/// Text that ends at the right edge, if it fits after column from.
+fn right(y: usize, from: usize, cols: usize, s: &str, color: u32) {
+    let w = ffi::text_width(s);
+    if from + w + 2 <= cols {
+        ffi::put(cols - w - 1, y, s, color, theme::BG, theme::PLAIN, w);
+    }
+}
+
+fn header(app: &App, now: i64) {
+    let cols = app.cols;
+    let mut x = 1;
+    x += ffi::put(x, 0, "MilkMan", theme::GOLD, theme::BG, theme::BOLD, cols) + 2;
+    let (label, color) = match app.conn {
+        Conn::Live => ("● LIVE", theme::GREEN),
+        Conn::Connecting => (if now / 400 % 2 == 0 { "● CONNECTING" } else { "○ CONNECTING" }, theme::GOLD),
+        Conn::Offline => ("○ OFFLINE", theme::RED),
+    };
+    x += ffi::put(x, 0, label, color, theme::BG, theme::BOLD, cols) + 2;
+    if !app.model.is_empty() {
+        x += ffi::put(x, 0, &app.model, theme::VIOLET, theme::BG, theme::PLAIN, cols) + 2;
+    }
+    if !app.session.is_empty() {
+        right(0, x, cols, &app.session, theme::DIM);
+    }
+}
+
+fn empty(app: &App, r: &Rows, now: i64) {
+    let cols = app.cols;
+    if r.body_h < orbit::H + 3 || cols < orbit::W + 2 {
+        return;
+    }
+    let y = r.body + (r.body_h - orbit::H - 2) / 2;
+    orbit::draw((cols - orbit::W) / 2, y, now);
+    let hint = "Ask for anything. Type / for commands.";
+    let w = ffi::text_width(hint);
+    ffi::put((cols - w) / 2, y + orbit::H + 1, hint, theme::DIM, theme::BG, theme::PLAIN, w);
+}
+
+/// Slash commands that match, just above the composer.
+fn menu(app: &App, r: &Rows) {
+    let found = app.input.matches(!app.asks.is_empty());
+    let n = if found.len() > r.body_h { r.body_h } else { found.len() };
+    let y = r.body + r.body_h - n;
+    let mut i = 0;
+    while i < n {
+        let c = &input::COMMANDS[found[i]];
+        let on = app.input.chosen() == Some(i);
+        ffi::put(0, y + i, &" ".repeat(app.cols), theme::TEXT, theme::PANEL, theme::PLAIN, app.cols);
+        ffi::put(1, y + i, if on { ">" } else { " " }, theme::GOLD, theme::PANEL, theme::BOLD, 1);
+        ffi::put(3, y + i, c.name, theme::GOLD, theme::PANEL, theme::BOLD, 12);
+        ffi::put(15, y + i, c.about, theme::DIM, theme::PANEL, theme::PLAIN, app.cols);
+        i += 1;
+    }
+}
+
+fn composer(app: &App, r: &Rows, lines: &[(usize, usize)]) -> Option<(usize, usize)> {
+    let (row, col) = app.input.position(lines);
+    let first = if row >= r.input_h { row + 1 - r.input_h } else { 0 };
+    let width = input_width(app.cols) + 1;
+    ffi::put(1, r.input, ">", theme::GOLD, theme::BG, theme::BOLD, 1);
+    let mut i = 0;
+    while i < r.input_h && first + i < lines.len() {
+        let (from, to) = lines[first + i];
+        ffi::put(PROMPT_X, r.input + i, &app.input.text[from..to], theme::TEXT, theme::BG, theme::PLAIN, width);
+        i += 1;
+    }
+    let x = PROMPT_X + col;
+    Some((if x < app.cols { x } else { app.cols - 1 }, r.input + row - first))
+}
+
+pub fn money(micros: i64) -> String {
+    let cents = (micros + 50) / 100; // hundredths of a cent
+    format!("${}.{:04}", cents / 10_000, cents % 10_000)
+}
+
+pub fn count(n: i64) -> String {
+    if n < 1000 {
+        format!("{}", n)
+    } else if n < 1_000_000 {
+        format!("{}.{}k", n / 1000, n % 1000 / 100)
+    } else {
+        format!("{}.{}M", n / 1_000_000, n % 1_000_000 / 100_000)
+    }
+}
+
+fn status(app: &App, now: i64) {
+    let cols = app.cols;
+    if app.rows < 3 {
+        return;
+    }
+    let y = app.rows - 1;
+    let mut x = 1;
+    if !app.asks.is_empty() {
+        x += ffi::put(x, y, "waiting for you: /allow  /always  /deny", theme::GOLD, theme::BG, theme::BOLD, cols);
+    } else if app.busy {
+        x += ffi::put(x, y, viewport::spinner(now), theme::VIOLET, theme::BG, theme::BOLD, 1) + 1;
+        let word = if app.stopping { "stopping" } else { "working" };
+        let text = format!("{} {}s", word, (now - app.busy_since) / 1000);
+        x += ffi::put(x, y, &text, theme::VIOLET, theme::BG, theme::PLAIN, cols);
+    } else {
+        x += ffi::put(x, y, "ready", theme::DIM, theme::BG, theme::PLAIN, cols);
+    }
+    x += 3;
+    if app.tokens_in + app.tokens_out > 0 && x < cols {
+        let used = format!("{} in  {} out  {}", count(app.tokens_in), count(app.tokens_out), money(app.cost));
+        x += ffi::put(x, y, &used, theme::DIM, theme::BG, theme::PLAIN, cols) + 3;
+    }
+    match app.view.below() {
+        Some(n) => right(y, x, cols, &format!("↓ {} more lines  PgDn", n), theme::GOLD),
+        None => {
+            let keys = if app.busy {
+                "PgUp scroll  Ctrl-C stop"
+            } else {
+                "Enter send  Alt-Enter new line  PgUp scroll  Ctrl-C quit"
+            };
+            right(y, x, cols, keys, theme::DIM);
+        }
+    }
+}

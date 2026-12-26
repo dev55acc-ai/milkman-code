@@ -1,0 +1,706 @@
+//! Application state and the event loop. Every network result arrives as an
+//! event, so typing and scrolling never wait for the server.
+
+use crate::ffi;
+use crate::ffi::{Event, Json};
+use crate::input;
+use crate::input::Composer;
+use crate::keys::{Decoder, Key};
+use crate::layout;
+use crate::protocol;
+use crate::protocol::{Call, Update};
+use crate::viewport::{Kind, Viewport};
+
+const FRAME_MS: i64 = 33;
+const ESC_MS: i64 = 40;
+const PASTE_MS: i64 = 1000;
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum Conn {
+    Connecting,
+    Live,
+    Offline,
+}
+
+pub struct Options {
+    pub server: Option<String>, // attach here instead of starting a server
+    pub password: String,
+}
+
+pub struct Ask {
+    id: String,
+    session: String,
+}
+
+pub struct App {
+    pub cols: usize,
+    pub rows: usize,
+    pub view: Viewport,
+    pub input: Composer,
+    pub conn: Conn,
+    pub model: String,
+    pub session: String,
+    pub busy: bool,
+    pub busy_since: i64,
+    pub stopping: bool,
+    pub cost: i64,
+    pub tokens_in: i64,
+    pub tokens_out: i64,
+    pub asks: Vec<Ask>,
+    options: Options,
+    version: String,
+    keys: Decoder,
+    calls: Vec<(i32, Call)>,
+    waiting: Vec<String>, // prompts typed before the session existed
+    children: Vec<String>,
+    stream: i32,
+    retry_at: i64, // 0: no reconnect planned
+    retries: i64,
+    quit: bool,
+    dirty: bool,
+}
+
+pub fn run(options: Options) -> bool {
+    if !ffi::term_enter() {
+        return false;
+    }
+    let mut app = App {
+        cols: 80,
+        rows: 24,
+        view: Viewport::new(),
+        input: Composer::new(),
+        conn: Conn::Connecting,
+        model: String::new(),
+        session: String::new(),
+        busy: false,
+        busy_since: 0,
+        stopping: false,
+        cost: 0,
+        tokens_in: 0,
+        tokens_out: 0,
+        asks: Vec::new(),
+        options,
+        version: String::new(),
+        keys: Decoder::new(),
+        calls: Vec::new(),
+        waiting: Vec::new(),
+        children: Vec::new(),
+        stream: 0,
+        retry_at: 0,
+        retries: 0,
+        quit: false,
+        dirty: true,
+    };
+    app.begin();
+    app.main_loop();
+    ffi::http_close_all();
+    ffi::term_leave();
+    ffi::server_stop();
+    true
+}
+
+impl App {
+    fn main_loop(&mut self) {
+        let mut drawn = 0;
+        let mut typed = 0;
+        while !self.quit {
+            let now = ffi::now_ms();
+            let moving = self.busy || self.view.is_empty() || self.conn == Conn::Connecting;
+            let mut wait = 60_000;
+            if moving || self.dirty {
+                wait = drawn + FRAME_MS - now;
+            }
+            if self.keys.waiting() || self.keys.pasting() {
+                wait = least(wait, ESC_MS);
+            }
+            if self.retry_at > 0 {
+                wait = least(wait, self.retry_at - now);
+            }
+            ffi::poll(if wait > 0 { wait as i32 } else { 0 });
+
+            let now = ffi::now_ms();
+            let mut echo = false;
+            while let Some(ev) = ffi::next_event() {
+                if ev.kind == ffi::EV_INPUT {
+                    typed = now;
+                    echo = true;
+                }
+                self.on_event(ev, now);
+                self.dirty = true;
+            }
+            let quiet = if self.keys.pasting() { PASTE_MS } else { ESC_MS };
+            if (self.keys.waiting() || self.keys.pasting()) && now - typed >= quiet {
+                if let Some(key) = self.keys.flush() {
+                    self.on_key(key, now);
+                    echo = true;
+                }
+            }
+            if self.retry_at > 0 && now >= self.retry_at {
+                self.retry_at = 0;
+                self.open_stream();
+            }
+            // Echo typing at once. Everything else shares the frame rate, so a
+            // burst of tokens costs one redraw.
+            if echo || (moving || self.dirty) && now - drawn >= FRAME_MS {
+                layout::draw(self, now);
+                drawn = now;
+                self.dirty = false;
+            }
+        }
+    }
+
+    fn error(&mut self, text: &str) {
+        self.view.push(Kind::Error, "", text);
+    }
+
+    fn notice(&mut self, text: &str) {
+        self.view.push(Kind::Notice, "", text);
+    }
+
+    // ---- connection ----
+
+    /// Start a private server, or attach to the one that was given.
+    fn begin(&mut self) {
+        self.conn = Conn::Connecting;
+        self.retries = 0;
+        self.retry_at = 0;
+        match self.options.server.clone() {
+            Some(url) => {
+                let password = self.options.password.clone();
+                self.attach(&url, Some(&password));
+            }
+            None => {
+                ffi::server_spawn(); // the result arrives as an event
+            }
+        }
+    }
+
+    fn attach(&mut self, url: &str, password: Option<&str>) {
+        let r = ffi::http_target(url, password);
+        if r < 0 {
+            self.conn = Conn::Offline;
+            self.error(&format!("Can't use {}: {}.", url, protocol::errno(-r)));
+            return;
+        }
+        self.call(protocol::info(), Call::Info);
+        self.open_stream();
+    }
+
+    fn open_stream(&mut self) {
+        self.conn = Conn::Connecting;
+        self.stream = protocol::events();
+        if self.stream < 0 {
+            let status = self.stream;
+            self.stream_closed(status);
+        }
+    }
+
+    fn stream_closed(&mut self, status: i32) {
+        self.stream = 0;
+        if self.conn == Conn::Offline {
+            return;
+        }
+        if self.busy {
+            self.settle();
+            self.notice("The connection dropped mid-reply, so part of it may be missing here.");
+        }
+        self.asks.clear();
+        if status == 401 {
+            self.conn = Conn::Offline;
+            self.error("The server rejected the password.");
+            return;
+        }
+        self.conn = Conn::Connecting;
+        let wait = 250 << least(self.retries, 5);
+        self.retries += 1;
+        if self.retries == 5 {
+            self.error("Can't reach the server. Still trying.");
+        }
+        self.retry_at = ffi::now_ms() + wait;
+    }
+
+    fn server_gone(&mut self, why: &str) {
+        self.conn = Conn::Offline;
+        self.stream = 0;
+        self.retry_at = 0;
+        self.settle();
+        self.asks.clear();
+        self.error(&format!("{}\nType /connect to start it again.", why.trim()));
+    }
+
+    /// Remember a request, or report why it couldn't start.
+    fn call(&mut self, id: i32, call: Call) {
+        if id > 0 {
+            self.calls.push((id, call));
+        } else {
+            self.on_reply(call, id, &[]);
+        }
+    }
+
+    // ---- events ----
+
+    fn on_event(&mut self, ev: Event, now: i64) {
+        match ev.kind {
+            ffi::EV_INPUT => {
+                self.keys.feed(&ev.data);
+                while let Some(key) = self.keys.next() {
+                    self.on_key(key, now);
+                }
+            }
+            ffi::EV_RESIZE => {
+                self.cols = ev.id as usize;
+                self.rows = ev.status as usize;
+                ffi::screen_resize(self.cols, self.rows);
+            }
+            ffi::EV_SERVER_READY => self.attach(&ev.text(), None),
+            ffi::EV_SERVER_EXIT => self.server_gone(&ev.text()),
+            ffi::EV_SSE_DATA => {
+                if ev.id == self.stream {
+                    self.on_update(protocol::decode(&ev.data), now);
+                }
+            }
+            ffi::EV_SSE_CLOSED => {
+                if ev.id == self.stream {
+                    self.stream_closed(ev.status);
+                }
+            }
+            ffi::EV_HTTP => {
+                let mut i = 0;
+                while i < self.calls.len() {
+                    if self.calls[i].0 == ev.id {
+                        let (_, call) = self.calls.remove(i);
+                        self.on_reply(call, ev.status, &ev.data);
+                        break;
+                    }
+                    i += 1;
+                }
+            }
+            ffi::EV_INPUT_EOF => self.quit = true,
+            _ => {}
+        }
+    }
+
+    fn work(&mut self, now: i64) {
+        if !self.busy {
+            self.busy = true;
+            self.busy_since = now;
+            self.stopping = false;
+        }
+    }
+
+    fn settle(&mut self) {
+        self.busy = false;
+        self.stopping = false;
+        self.view.stop_running();
+    }
+
+    fn on_update(&mut self, msg: protocol::Incoming, now: i64) {
+        let own = !self.session.is_empty() && msg.session == self.session;
+        // Subagents run in child sessions. Only their permission questions
+        // matter here, since an unanswered one would stall the parent.
+        match msg.update {
+            Update::Connected => {
+                self.conn = Conn::Live;
+                self.retries = 0;
+                if self.session.is_empty() {
+                    self.call(protocol::create_session(), Call::Create);
+                }
+                return;
+            }
+            Update::ModelsChanged => {
+                if self.model.is_empty() {
+                    self.call(protocol::default_model(), Call::DefaultModel);
+                }
+                return;
+            }
+            Update::ChildCreated { id, parent } => {
+                if !parent.is_empty() && (parent == self.session || self.children.contains(&parent)) {
+                    self.children.push(id);
+                }
+                return;
+            }
+            Update::Asked { id, action, what } => {
+                if own || self.children.contains(&msg.session) {
+                    self.notice(&format!(
+                        "MilkMan wants to use {}: {}\n/allow once, /always, or /deny",
+                        action, what
+                    ));
+                    self.asks.push(Ask { id, session: msg.session });
+                }
+                return;
+            }
+            Update::Answered { id } => {
+                self.asks.retain(|a| a.id != id);
+                return;
+            }
+            other => {
+                if own {
+                    self.on_own_update(other, now);
+                }
+            }
+        }
+    }
+
+    fn on_own_update(&mut self, update: Update, now: i64) {
+        match update {
+            Update::Started => self.work(now),
+            Update::Succeeded => self.settle(),
+            Update::Failed(why) => {
+                self.settle();
+                self.error(if why.is_empty() { "The reply failed." } else { &why });
+            }
+            Update::Interrupted => {
+                self.settle();
+                self.notice("Stopped.");
+            }
+            Update::Retry(why) => self.notice(&format!("{} Trying again.", why)),
+            Update::Step { model } => {
+                if !model.is_empty() {
+                    self.model = model;
+                }
+            }
+            Update::Text { key, delta } => self.view.stream(Kind::Reply, &key, &delta),
+            Update::TextEnd { key, text } => self.view.replace(Kind::Reply, &key, &text),
+            Update::Thinking { key, delta } => self.view.stream(Kind::Thinking, &key, &delta),
+            Update::ThinkingEnd { key, text } => {
+                if !text.is_empty() {
+                    self.view.replace(Kind::Thinking, &key, &text);
+                }
+            }
+            Update::ToolNamed { key, name } => self.view.replace(Kind::Tool, &key, &name),
+            Update::ToolCalled { key, name, input } => {
+                // The name usually came earlier, with the start of the input.
+                let known = self.view.text_of(&key);
+                let name = if name.is_empty() { known } else { name };
+                self.view.replace(Kind::Tool, &key, &format!("{}  {}", name, input));
+            }
+            Update::ToolDone { key, output } => self.tool_result(&key, true, &output),
+            Update::ToolFailed { key, error } => self.tool_result(&key, false, &error),
+            Update::Usage { cost, input, output } => {
+                self.cost = cost;
+                self.tokens_in = input;
+                self.tokens_out = output;
+            }
+            _ => {}
+        }
+    }
+
+    /// Show the first lines of a tool's output under its call.
+    fn tool_result(&mut self, key: &str, ok: bool, output: &str) {
+        const SHOWN: usize = 5;
+        let mut text = self.view.text_of(key);
+        let mut n = 0;
+        for line in output.trim_end().lines() {
+            if n < SHOWN {
+                text.push('\n');
+                let mut k = 0;
+                for c in line.chars() {
+                    if k == 400 {
+                        text.push('…');
+                        break;
+                    }
+                    text.push(c);
+                    k += 1;
+                }
+            }
+            n += 1;
+        }
+        if n > SHOWN {
+            text.push_str(&format!("\n… {} more lines", n - SHOWN));
+        }
+        self.view.replace(Kind::Tool, key, &text);
+        self.view.finish(key, ok);
+    }
+
+    fn on_reply(&mut self, call: Call, status: i32, body: &[u8]) {
+        let ok = status >= 200 && status < 300;
+        let why = if ok { String::new() } else { protocol::failure(status, body) };
+        match call {
+            Call::Info => {
+                if ok {
+                    self.version = Json::parse(body).text("version");
+                }
+            }
+            Call::Create => {
+                let j = Json::parse(body);
+                let id = j.text("data.id");
+                if !ok || id.is_empty() {
+                    self.error(&format!("Couldn't start a session: {}.", if ok { "no id in the reply" } else { &why }));
+                    return;
+                }
+                self.session = id;
+                self.model = protocol::model_of(&j, "data.model");
+                if self.model.is_empty() {
+                    self.call(protocol::default_model(), Call::DefaultModel);
+                }
+                let waiting = std::mem::take(&mut self.waiting);
+                for text in waiting {
+                    self.send(text);
+                }
+            }
+            Call::Prompt(text) => {
+                if !ok {
+                    self.settle();
+                    self.error(&format!("Not sent: {}.", why));
+                    if self.input.text.is_empty() {
+                        self.input.set(&text);
+                    }
+                }
+            }
+            Call::Interrupt => {
+                if !ok {
+                    self.stopping = false;
+                    self.error(&format!("Couldn't stop it: {}.", why));
+                }
+            }
+            Call::DefaultModel => {
+                if ok && self.model.is_empty() {
+                    self.model = protocol::model_of(&Json::parse(body), "data");
+                }
+            }
+            Call::Models(want) => {
+                if ok {
+                    self.show_models(&Json::parse(body), &want);
+                } else {
+                    self.error(&format!("Couldn't list models: {}.", why));
+                }
+            }
+            Call::SetModel(name) => {
+                if ok {
+                    self.notice(&format!("Now using {}.", name));
+                    self.model = name;
+                } else {
+                    self.error(&format!("Couldn't switch to {}: {}.", name, why));
+                }
+            }
+            Call::Sessions => {
+                if ok {
+                    self.show_sessions(&Json::parse(body));
+                } else {
+                    self.error(&format!("Couldn't list sessions: {}.", why));
+                }
+            }
+            Call::Reply => {
+                if !ok {
+                    self.error(&format!("Your answer didn't reach the tool: {}.", why));
+                }
+            }
+        }
+    }
+
+    /// List models that match, or switch when want is exactly one model's id.
+    fn show_models(&mut self, j: &Json, want: &str) {
+        const SHOWN: usize = 20;
+        let total = j.count("data");
+        let needle = want.to_lowercase();
+        let mut out = String::new();
+        let mut n = 0;
+        let mut i = 0;
+        while i < total {
+            let at = format!("data.{}", i);
+            let full = protocol::model_of(j, &at);
+            if !want.is_empty() && full == want {
+                let provider = j.text(&format!("{}.providerID", at));
+                let id = j.text(&format!("{}.id", at));
+                let session = self.session.clone();
+                self.call(protocol::set_model(&session, &provider, &id), Call::SetModel(full));
+                return;
+            }
+            let name = j.text(&format!("{}.name", at));
+            if full.to_lowercase().contains(&needle) || name.to_lowercase().contains(&needle) {
+                if n < SHOWN {
+                    out.push_str(&format!("\n  {}  {}", full, name));
+                }
+                n += 1;
+            }
+            i += 1;
+        }
+        let text = if total == 0 {
+            String::from("The model list is still loading. Try again in a moment.")
+        } else if n == 0 {
+            format!("No model matches \"{}\".", want)
+        } else {
+            let head = if want.is_empty() { format!("{} models", n) } else { format!("{} models match \"{}\"", n, want) };
+            let more = if n > SHOWN { format!("\n  … {} more", n - SHOWN) } else { String::new() };
+            format!("{}{}{}\n/models <word> searches. /models <id> switches.", head, out, more)
+        };
+        self.notice(&text);
+    }
+
+    fn show_sessions(&mut self, j: &Json) {
+        const SHOWN: usize = 15;
+        let total = j.count("data");
+        let mut out = format!("{} recent sessions", total);
+        let mut i = 0;
+        while i < total && i < SHOWN {
+            let id = j.text(&format!("data.{}.id", i));
+            let title = j.text(&format!("data.{}.title", i));
+            let here = if id == self.session { "  (this one)" } else { "" };
+            out.push_str(&format!("\n  {}  {}{}", id, if title.is_empty() { "untitled" } else { &title }, here));
+            i += 1;
+        }
+        self.notice(&out);
+    }
+
+    // ---- keyboard ----
+
+    fn on_key(&mut self, key: Key, now: i64) {
+        let width = layout::input_width(self.cols);
+        match key {
+            Key::Char(c) => {
+                let mut b = [0u8; 4];
+                let s = c.encode_utf8(&mut b);
+                self.input.insert(s);
+            }
+            Key::Paste(text) => self.input.insert(&text),
+            Key::Newline => self.input.insert("\n"),
+            Key::Enter => self.submit(now),
+            Key::Tab => self.input.complete(!self.asks.is_empty()),
+            Key::Backspace => self.input.backspace(),
+            Key::Delete => self.input.delete(),
+            Key::Left => self.input.left(),
+            Key::Right => self.input.right(),
+            Key::Up => self.input.up(width),
+            Key::Down => self.input.down(width),
+            Key::WordLeft => self.input.word_left(),
+            Key::WordRight => self.input.word_right(),
+            Key::Home => self.input.home(),
+            Key::End => self.input.end(),
+            Key::KillToEnd => self.input.kill_to_end(),
+            Key::KillToStart => self.input.kill_to_start(),
+            Key::KillWord => self.input.kill_word(),
+            Key::PageUp => self.view.scroll_up(self.view.page()),
+            Key::PageDown => self.view.scroll_down(self.view.page()),
+            Key::Esc => self.view.to_end(),
+            Key::Eof => {
+                if self.input.text.is_empty() {
+                    self.quit = true;
+                } else {
+                    self.input.delete();
+                }
+            }
+            Key::Interrupt => self.interrupt(),
+        }
+    }
+
+    /// Ctrl-C stops a running reply. A second one leaves, in case the server is
+    /// stuck. When idle it clears typed text, or leaves if there is none.
+    fn interrupt(&mut self) {
+        if self.busy && !self.stopping && !self.session.is_empty() {
+            self.stopping = true;
+            let session = self.session.clone();
+            self.call(protocol::interrupt(&session), Call::Interrupt);
+        } else if !self.busy && !self.input.text.is_empty() {
+            self.input.set("");
+        } else {
+            self.quit = true;
+        }
+    }
+
+    fn submit(&mut self, now: i64) {
+        if self.input.text.trim().is_empty() {
+            return;
+        }
+        if self.input.text.starts_with('/') && !self.input.text.contains('\n') {
+            let line = self.input.take();
+            self.command(line.trim());
+            return;
+        }
+        if self.conn == Conn::Offline {
+            self.notice("Not connected, so nothing was sent. Type /connect first.");
+            return;
+        }
+        let text = self.input.take();
+        self.view.push(Kind::User, "", &text);
+        self.view.to_end();
+        self.work(now);
+        if self.session.is_empty() {
+            self.waiting.push(text);
+        } else {
+            self.send(text);
+        }
+    }
+
+    fn send(&mut self, text: String) {
+        let id = protocol::prompt(&self.session, &text);
+        self.call(id, Call::Prompt(text));
+    }
+
+    fn command(&mut self, line: &str) {
+        let (word, rest) = match line.find(' ') {
+            Some(i) => (&line[..i], line[i + 1..].trim()),
+            None => (line, ""),
+        };
+        // An unambiguous prefix is enough, as in /mo.
+        let found = input::find(word, true);
+        let mut name = word;
+        if found.len() == 1 {
+            name = input::COMMANDS[found[0]].name;
+        }
+        self.view.to_end();
+        match name {
+            "/quit" => self.quit = true,
+            "/clear" => self.view.clear(),
+            "/help" => self.help(),
+            "/models" => {
+                let want = rest.to_string();
+                self.call(protocol::models(), Call::Models(want));
+            }
+            "/sessions" => self.call(protocol::sessions(), Call::Sessions),
+            "/credits" => self.credits(),
+            "/connect" => self.connect(),
+            "/allow" => self.answer("once"),
+            "/always" => self.answer("always"),
+            "/deny" => self.answer("reject"),
+            _ => self.error(&format!("No command called {}. Type /help for the list.", word)),
+        }
+    }
+
+    fn answer(&mut self, decision: &str) {
+        if self.asks.is_empty() {
+            self.notice("Nothing is waiting for permission.");
+            return;
+        }
+        let ask = self.asks.remove(0);
+        self.call(protocol::answer(&ask.session, &ask.id, decision), Call::Reply);
+    }
+
+    fn connect(&mut self) {
+        if self.conn == Conn::Offline {
+            self.notice("Connecting.");
+            self.begin();
+            return;
+        }
+        let server = if self.version.is_empty() { String::from("the server") } else { format!("milkman {}", self.version) };
+        self.notice(&format!(
+            "Connected to {}.\nTo add a provider key, set MILKMAN_API_KEY or OPENROUTER_API_KEY and start again.",
+            server
+        ));
+    }
+
+    fn credits(&mut self) {
+        let text = format!(
+            "This session: {}, {} tokens in, {} out.\nYour account balance is at milkmaninc.com.",
+            layout::money(self.cost),
+            layout::count(self.tokens_in),
+            layout::count(self.tokens_out)
+        );
+        self.notice(&text);
+    }
+
+    fn help(&mut self) {
+        let mut out = String::from("Commands");
+        for c in input::COMMANDS.iter() {
+            out.push_str(&format!("\n  {}  {}", c.name, c.about));
+        }
+        out.push_str("\n\nKeys\n  Enter sends. Alt-Enter, Shift-Enter or Ctrl-J starts a new line.");
+        out.push_str("\n  Up and Down recall earlier prompts. PgUp and PgDn scroll. Esc returns to the end.");
+        out.push_str("\n  Ctrl-Left and Ctrl-Right move by word. Ctrl-A, E, U, K and W edit the line.");
+        out.push_str("\n  Ctrl-C stops a reply, clears the prompt, or quits.");
+        self.notice(&out);
+    }
+}
+
+fn least(a: i64, b: i64) -> i64 {
+    if a < b { a } else { b }
+}

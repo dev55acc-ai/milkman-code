@@ -1,0 +1,409 @@
+//! Transcript with unlimited scrollback. Each block caches its wrapped lines as
+//! byte ranges, and new text only rewraps the last line, so streaming stays cheap
+//! in a long conversation.
+
+use crate::ffi;
+use crate::theme;
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum Kind {
+    User,
+    Reply,
+    Thinking,
+    Tool,
+    Error,
+    Notice,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum State {
+    Running,
+    Done,
+    Failed,
+}
+
+pub struct Block {
+    kind: Kind,
+    key: String, // server id that later events refer to, or empty
+    text: String,
+    state: State,
+    lines: Vec<(usize, usize)>,
+    width: usize, // width the lines were wrapped for; 0 means never
+}
+
+impl Block {
+    fn rewrap(&mut self, width: usize) {
+        if self.width != width {
+            self.width = width;
+            self.lines.clear();
+            wrap(&self.text, 0, width, &mut self.lines);
+        }
+    }
+
+    fn append(&mut self, more: &str) {
+        self.text.push_str(more);
+        // Lines before the last are final, since each break depends only on the
+        // text up to it.
+        if let Some(last) = self.lines.pop() {
+            wrap(&self.text, last.0, self.width, &mut self.lines);
+        }
+    }
+
+    /// Rows on screen, with the blank row that follows.
+    fn height(&self) -> usize {
+        self.lines.len() + 1
+    }
+}
+
+pub struct Viewport {
+    blocks: Vec<Block>,
+    top: usize,
+    follow: bool,
+    width: usize,
+    height: usize,
+}
+
+const GUTTER: usize = 3;
+
+impl Viewport {
+    pub fn new() -> Viewport {
+        Viewport { blocks: Vec::new(), top: 0, follow: true, width: 80, height: 20 }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.blocks.is_empty()
+    }
+
+    pub fn clear(&mut self) {
+        self.blocks.clear();
+        self.top = 0;
+        self.follow = true;
+    }
+
+    pub fn push(&mut self, kind: Kind, key: &str, text: &str) {
+        let mut block = Block {
+            kind,
+            key: key.to_string(),
+            text: clean(text),
+            state: State::Running,
+            lines: Vec::new(),
+            width: 0,
+        };
+        block.rewrap(self.width);
+        self.blocks.push(block);
+    }
+
+    // Events nearly always refer to a recent block, so search from the end.
+    fn find(&self, key: &str) -> Option<usize> {
+        let mut i = self.blocks.len();
+        while i > 0 {
+            i -= 1;
+            if self.blocks[i].key == key {
+                return Some(i);
+            }
+        }
+        None
+    }
+
+    /// Add streamed text to the block with this key, creating it if needed.
+    pub fn stream(&mut self, kind: Kind, key: &str, more: &str) {
+        match self.find(key) {
+            Some(i) => self.blocks[i].append(&clean(more)),
+            None => self.push(kind, key, more),
+        }
+    }
+
+    /// Replace a block's whole text, creating it if needed.
+    pub fn replace(&mut self, kind: Kind, key: &str, text: &str) {
+        match self.find(key) {
+            Some(i) => {
+                let text = clean(text);
+                let width = self.width;
+                let b = &mut self.blocks[i];
+                if b.text != text {
+                    b.text = text;
+                    b.width = 0;
+                    b.rewrap(width);
+                }
+            }
+            None => self.push(kind, key, text),
+        }
+    }
+
+    pub fn text_of(&self, key: &str) -> String {
+        match self.find(key) {
+            Some(i) => self.blocks[i].text.clone(),
+            None => String::new(),
+        }
+    }
+
+    pub fn finish(&mut self, key: &str, ok: bool) {
+        if let Some(i) = self.find(key) {
+            self.blocks[i].state = if ok { State::Done } else { State::Failed };
+        }
+    }
+
+    /// Tools still marked running when a turn ends will never report back.
+    pub fn stop_running(&mut self) {
+        for b in self.blocks.iter_mut() {
+            if b.kind == Kind::Tool && b.state == State::Running {
+                b.state = State::Failed;
+            }
+        }
+    }
+
+    fn total(&self) -> usize {
+        let mut n = 0;
+        for b in self.blocks.iter() {
+            n += b.height();
+        }
+        n
+    }
+
+    fn max_top(&self) -> usize {
+        let t = self.total();
+        if t > self.height { t - self.height } else { 0 }
+    }
+
+    /// Fit a new size, keeping the text at the top of the view in place.
+    pub fn resize(&mut self, cols: usize, height: usize) {
+        let width = if cols > GUTTER + 2 { cols - GUTTER - 1 } else { 1 };
+        self.height = height;
+        if width == self.width {
+            return;
+        }
+        let mut anchor = None;
+        if !self.follow {
+            let mut row = 0;
+            for (i, b) in self.blocks.iter().enumerate() {
+                if self.top < row + b.height() {
+                    let n = self.top - row;
+                    let at = if n < b.lines.len() { b.lines[n].0 } else { b.text.len() };
+                    anchor = Some((i, at));
+                    break;
+                }
+                row += b.height();
+            }
+        }
+        self.width = width;
+        for b in self.blocks.iter_mut() {
+            b.rewrap(width);
+        }
+        if let Some((i, at)) = anchor {
+            let mut row = 0;
+            let mut k = 0;
+            while k < i {
+                row += self.blocks[k].height();
+                k += 1;
+            }
+            for l in self.blocks[i].lines.iter() {
+                if l.1 >= at {
+                    break;
+                }
+                row += 1;
+            }
+            self.top = row;
+        }
+    }
+
+    pub fn page(&self) -> usize {
+        if self.height > 3 { self.height - 2 } else { 1 }
+    }
+
+    pub fn scroll_up(&mut self, n: usize) {
+        let max = self.max_top();
+        if self.follow {
+            self.top = max;
+        }
+        if max > 0 {
+            self.follow = false;
+            self.top = if self.top > n { self.top - n } else { 0 };
+        }
+    }
+
+    pub fn scroll_down(&mut self, n: usize) {
+        if !self.follow {
+            self.top += n;
+            self.follow = self.top >= self.max_top();
+        }
+    }
+
+    pub fn to_end(&mut self) {
+        self.follow = true;
+    }
+
+    /// Lines hidden below the view, or None while following the end.
+    pub fn below(&self) -> Option<usize> {
+        if self.follow {
+            return None;
+        }
+        let max = self.max_top();
+        if max > self.top { Some(max - self.top) } else { None }
+    }
+
+    pub fn draw(&mut self, y: usize, now: i64) {
+        let max = self.max_top();
+        if self.follow || self.top >= max {
+            self.top = max;
+            self.follow = true;
+        }
+        let bottom = self.top + self.height;
+        let mut row = 0;
+        for b in self.blocks.iter() {
+            if row >= bottom {
+                break;
+            }
+            let n = b.lines.len();
+            if row + n > self.top {
+                let mut i = if self.top > row { self.top - row } else { 0 };
+                while i < n && row + i < bottom {
+                    draw_line(b, i, y + row + i - self.top, self.width, now);
+                    i += 1;
+                }
+            }
+            row += b.height();
+        }
+    }
+}
+
+fn draw_line(b: &Block, i: usize, y: usize, width: usize, now: i64) {
+    let (from, to) = b.lines[i];
+    let head = match b.text.find('\n') {
+        Some(n) => from < n,
+        None => true,
+    };
+    let (color, attrs) = match b.kind {
+        Kind::User => (theme::GOLD, theme::PLAIN),
+        Kind::Reply => (theme::TEXT, theme::PLAIN),
+        Kind::Thinking => (theme::DIM, theme::ITALIC),
+        Kind::Tool => (if head { theme::TEXT } else { theme::DIM }, theme::PLAIN),
+        Kind::Error => (theme::RED, theme::PLAIN),
+        Kind::Notice => (theme::DIM, theme::PLAIN),
+    };
+    let (mark, mark_color) = match b.kind {
+        Kind::User => (">", theme::GOLD),
+        Kind::Reply => (if i == 0 { "●" } else { " " }, theme::VIOLET),
+        Kind::Thinking => ("│", theme::VIOLET),
+        Kind::Error => (if i == 0 { "!" } else { " " }, theme::RED),
+        Kind::Notice => (" ", theme::DIM),
+        Kind::Tool => {
+            if i > 0 {
+                ("│", theme::RULE)
+            } else {
+                match b.state {
+                    State::Running => (spinner(now), theme::VIOLET),
+                    State::Done => ("✓", theme::GREEN),
+                    State::Failed => ("✗", theme::RED),
+                }
+            }
+        }
+    };
+    ffi::put(1, y, mark, mark_color, theme::BG, theme::BOLD, 1);
+    ffi::put(GUTTER, y, &b.text[from..to], color, theme::BG, attrs, width);
+}
+
+pub fn spinner(now: i64) -> &'static str {
+    match (now / 120) % 4 {
+        0 => "|",
+        1 => "/",
+        2 => "-",
+        _ => "\\",
+    }
+}
+
+/// Word-wrap text from a byte offset, which must start a line.
+fn wrap(text: &str, from: usize, width: usize, out: &mut Vec<(usize, usize)>) {
+    let mut start = from;
+    let mut w = 0;
+    let mut space: Option<usize> = None; // last space on this line
+    for (k, c) in text[from..].char_indices() {
+        let i = from + k;
+        if c == '\n' {
+            out.push((start, i));
+            start = i + 1;
+            w = 0;
+            space = None;
+            continue;
+        }
+        let cw = ffi::width(c);
+        if w + cw > width && c == ' ' {
+            out.push((start, i)); // the break replaces this space
+            start = i + 1;
+            w = 0;
+            space = None;
+            continue;
+        }
+        while w + cw > width && i > start {
+            match space {
+                Some(s) => {
+                    out.push((start, s));
+                    start = s + 1;
+                    w = ffi::text_width(&text[start..i]);
+                    space = None;
+                }
+                None => {
+                    out.push((start, i));
+                    start = i;
+                    w = 0;
+                }
+            }
+        }
+        if c == ' ' && i > start {
+            space = Some(i);
+        }
+        w += cw;
+    }
+    out.push((start, text.len()));
+}
+
+/// Drop terminal escape sequences and control characters. Tool output is often
+/// colored, and none of it may reach the terminal as commands.
+pub fn clean(text: &str) -> String {
+    let mut plain = true;
+    for b in text.bytes() {
+        if b < 32 && b != b'\n' || b == 127 {
+            plain = false;
+            break;
+        }
+    }
+    if plain {
+        return text.to_string();
+    }
+    let mut out = String::new();
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' {
+            match chars.peek() {
+                Some('[') => {
+                    chars.next();
+                    while let Some(d) = chars.next() {
+                        if d >= '@' && d <= '~' {
+                            break;
+                        }
+                    }
+                }
+                Some(']') => {
+                    while let Some(d) = chars.next() {
+                        if d == '\x07' {
+                            break;
+                        }
+                        if d == '\x1b' {
+                            chars.next();
+                            break;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        } else if c == '\r' {
+            if chars.peek() != Some(&'\n') {
+                out.push('\n');
+            }
+        } else if c == '\t' {
+            out.push_str("    ");
+        } else if c == '\n' || (c as u32) >= 32 && c as u32 != 127 {
+            out.push(c);
+        }
+    }
+    out
+}

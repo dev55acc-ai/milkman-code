@@ -1,5 +1,5 @@
 #!/bin/bash
-# Build the experimental MilkMan Rattle TUI into a native x86-64 Linux ELF.
+# Build the MilkMan Rattle TUI into a native x86-64 Linux ELF.
 # Uses an unofficial prebuilt Rattle compiler (commit 3237c14) and --unproved.
 set -euo pipefail
 
@@ -45,6 +45,7 @@ L=$toolchain/lib
 LIBS=core,os,access,heap,global,alloc,std
 SRC=$here/src/main.rt
 
+rm -rf "$work"
 mkdir -p "$work"
 cd "$work"
 
@@ -80,8 +81,14 @@ $R object milkman.rtb "${exports[@]}" --crate-name milkman --output milkman.rto 
 
 $R imports milkman.rto --crate-name milkman --output imports.o --library-crates "$LIBS"
 
-cc -c "$here/src/host.c" -o host.o
-cc imports.o host.o -o image
+echo "compiling the C runtime"
+objs=()
+for c in "$here"/runtime/*.c; do
+  o=$work/$(basename "$c" .c).o
+  cc -std=c11 -O2 -Wall -Wextra -fstack-protector-strong -c "$c" -o "$o"
+  objs+=("$o")
+done
+cc imports.o "${objs[@]}" -o image
 
 $R link milkman.rto "${objects[@]}" --unproved --crate-name milkman --output "$out" \
   --image "$work/image" --library-crates "$LIBS"
