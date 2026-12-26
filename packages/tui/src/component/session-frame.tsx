@@ -20,6 +20,8 @@ import { useStorage } from "../context/storage"
 import { useDialog } from "../ui/dialog"
 import { Session } from "../routes/session"
 import { Sidebar } from "../routes/session/sidebar"
+import { PhosphorComputer } from "./phosphor-computer"
+import { PHOSPHOR_HEIGHT, PHOSPHOR_WIDTH } from "../phosphor/computer"
 import { clampSessionPaneWidth, SESSION_SIDEBAR_WIDTH } from "../ui/layout"
 import { createPaneResize } from "../ui/pane-resize"
 import { PaneResizeHandle } from "../ui/pane-resize-handle"
@@ -118,6 +120,14 @@ export function SessionFrame(props: { sessionID: string; verticalTabsWidth: numb
     if (selectedTerminal()) return "terminal"
     if (sidebarVisible()) return "sidebar"
   })
+  const phosphorVisible = createMemo(
+    () =>
+      !rightPane() &&
+      !fullscreen() &&
+      dialog.stack.length === 0 &&
+      availableWidth() >= PHOSPHOR_WIDTH + 72 &&
+      dimensions().height >= PHOSPHOR_HEIGHT + 8,
+  )
   const toggleSidebar = () => {
     batch(() => {
       const visible = rightPane() === "sidebar"
@@ -341,16 +351,34 @@ export function SessionFrame(props: { sessionID: string; verticalTabsWidth: numb
           />
         </Show>
       </box>
-      <Show when={rightPane() === "terminal" || rightPane() === "panel" || (rightPane() === "sidebar" && wide())}>
+      <Show
+        when={
+          rightPane() === "terminal" ||
+          rightPane() === "panel" ||
+          (rightPane() === "sidebar" && wide()) ||
+          phosphorVisible()
+        }
+      >
         <box
           ref={(value: BoxRenderable) => (rightNode = value)}
           flexShrink={0}
           width={
-            fullscreen() ? availableWidth() : rightPane() === "sidebar" ? SESSION_SIDEBAR_WIDTH : paneResize.size()
+            fullscreen()
+              ? availableWidth()
+              : rightPane() === "sidebar"
+                ? SESSION_SIDEBAR_WIDTH
+                : phosphorVisible()
+                  ? PHOSPHOR_WIDTH + 4
+                  : paneResize.size()
           }
           minWidth={0}
           minHeight={0}
         >
+          <Show when={phosphorVisible()}>
+            <box flexDirection="column" justifyContent="flex-end" paddingBottom={1} paddingLeft={1} paddingRight={3} height="100%">
+              <PhosphorComputer />
+            </box>
+          </Show>
           <Show
             when={rightPane() === "sidebar"}
             fallback={

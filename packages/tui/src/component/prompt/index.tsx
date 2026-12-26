@@ -113,6 +113,8 @@ export type PromptProps = {
     normal?: string[]
     shell?: string[]
   }
+  hideFooter?: boolean
+  hideMetadata?: boolean
 }
 
 export type PromptRef = {
@@ -1809,7 +1811,9 @@ export function Prompt(props: PromptProps) {
         return `Run a command… "${shell()[store.placeholder % shell().length]}"`
       }
       if (!list().length) return undefined
-      return `Ask anything… "${list()[store.placeholder % list().length]}"`
+      const suggestion = list()[store.placeholder % list().length]
+      if (suggestion === "Ask for a change, or type /") return suggestion
+      return `Ask anything… "${suggestion}"`
     })()
     if (!value) return undefined
     const width = dimensions().width < 44 ? dimensions().width - 5 : Math.min(75, dimensions().width - 4) - 5
@@ -1863,7 +1867,7 @@ export function Prompt(props: PromptProps) {
   })
   const maxHeight = createMemo(() => Math.max(6, Math.floor(dimensions().height / 3)))
 
-  const promptBg = createMemo(() => theme.decrease(theme.background.raised.base))
+  const promptBg = createMemo(() => theme.background.base)
 
   return (
     <>
@@ -2064,7 +2068,7 @@ export function Prompt(props: PromptProps) {
               cursorColor={disabled() ? theme.background.raised.base : theme.text.base}
               syntaxStyle={syntax()}
             />
-            <box flexDirection="row" flexShrink={0} paddingTop={1} gap={1} justifyContent="space-between">
+            <box flexDirection="row" flexShrink={0} paddingTop={1} gap={1} justifyContent="space-between" visible={props.hideMetadata !== true || store.mode === "shell"}>
               <PromptMetadataRow
                 mode={store.mode}
                 agent={agentLabel()}
@@ -2088,27 +2092,20 @@ export function Prompt(props: PromptProps) {
           borderColor={borderHighlight()}
           customBorderChars={{
             ...EmptyBorder,
-            vertical: promptBg().a !== 0 ? "╹" : " ",
+            vertical: " ",
           }}
         >
           <box
             height={1}
             border={["bottom"]}
             borderColor={promptBg()}
-            customBorderChars={
-              promptBg().a !== 0
-                ? {
-                    ...EmptyBorder,
-                    horizontal: "▀",
-                  }
-                : {
-                    ...EmptyBorder,
-                    horizontal: " ",
-                  }
-            }
+            customBorderChars={{
+              ...EmptyBorder,
+              horizontal: " ",
+            }}
           />
         </box>
-        <box width="100%" flexDirection="row" justifyContent="space-between" gap={2}>
+        <box width="100%" flexDirection="row" justifyContent="space-between" gap={2} visible={props.hideFooter !== true}>
           <Slot path="prompt.footer" input={footerInput()}>
             <Slot path="prompt.footer.status" input={footerInput()}>
               <box

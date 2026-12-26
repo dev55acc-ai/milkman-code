@@ -13,10 +13,17 @@ import { modelPreferenceKey } from "../model-preference"
 import { useLocation } from "../context/location"
 import { useNewDesigns } from "../config"
 import { DialogFreeModels } from "./dialog-model-free"
-import { FavoriteMarker, isFreeModel, prioritizeFavorites, sortModelOptions } from "./model-options"
+import { FavoriteMarker, ModelDetail, isFreeModel, prioritizeFavorites, sortModelOptions } from "./model-options"
 import { Spinner } from "./spinner"
 
 const signInDefaults = new Map([["google-ai-plan", { modelID: "gemini-helium", variant: "high" }]])
+
+function modelPrice(model: ModelInfo) {
+  if (isFreeModel(model)) return "Free"
+  const cost = model.cost[0]
+  if (!cost) return undefined
+  return `$${Number(cost.input.toFixed(2))}/$${Number(cost.output.toFixed(2))}`
+}
 
 /** After a sign-in: selects the provider's recommended model, or lists the models the integration just connected. */
 export function openAfterSignIn(
@@ -91,8 +98,19 @@ function DialogConnectedModels(props: {
     local.model.favorite().some((item) => item.providerID === value.providerID && item.modelID === value.modelID)
   // Under new designs the detail row shows the price, so the trailing slot only marks favorites.
   const trailing = (model: ModelInfo, favorite: boolean) => {
-    if (newDesigns()) return favorite ? <FavoriteMarker /> : undefined
-    return isFreeModel(model) ? "Free" : undefined
+    const price = modelPrice(model)
+    if (newDesigns()) {
+      if (!price && !favorite) return undefined
+      return (
+        <span>
+          {price ?? ""}
+          <Show when={favorite}>
+            <FavoriteMarker />
+          </Show>
+        </span>
+      )
+    }
+    return price ?? (isFreeModel(model) ? "Free" : undefined)
   }
   // OpenCode's own free models get their own group at the end of the list instead of joining "OpenCode".
   const freeGroup = (model: ModelInfo) =>
@@ -148,6 +166,7 @@ function DialogConnectedModels(props: {
             description: newDesigns() ? undefined : favorite ? "(Favorite)" : undefined,
             category: connected() ? (freeGroup(model) ? "Free" : (provider?.name ?? model.providerID)) : undefined,
             footer: trailing(model, favorite),
+            detail: () => <ModelDetail model={model} />,
             // Search results name the provider inline. The trailing slot keeps the favorite marker instead of
             // falling back to the provider name.
             searchDescription: newDesigns() ? (provider?.name ?? model.providerID) : undefined,
@@ -192,6 +211,7 @@ function DialogConnectedModels(props: {
             description: provider?.name ?? model.providerID,
             category,
             footer: trailing(model, isFavorite(item)),
+            detail: () => <ModelDetail model={model} />,
             onSelect: () => {
               props.onSelect(model.providerID, model.id)
             },

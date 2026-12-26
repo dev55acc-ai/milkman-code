@@ -78,6 +78,10 @@ import { DialogHighlights } from "./component/dialog-highlights"
 import { claim } from "./util/highlights"
 import { DialogThemeList } from "./component/dialog-theme-list"
 import { DialogHelp } from "./ui/dialog-help"
+import { DialogCredits } from "./component/dialog-credits"
+import { DialogRoute } from "./component/dialog-route"
+import { MilkmanStatus } from "./component/milkman-status"
+import { resetRoute, setRoute } from "./milkman/router"
 import { DialogAgent } from "./component/dialog-agent"
 import { DialogSessionList } from "./component/dialog-session-list"
 import { DialogOpen, DialogOpenKey, moveOpenSession } from "./component/dialog-open"
@@ -498,7 +502,7 @@ function App() {
   const app = useTuiApp()
   const startup = useTuiStartup()
   const config = useConfig()
-  const devtools = createMemo(() => config.data.debug?.devtools ?? app.channel === "local")
+  const devtools = createMemo(() => config.data.debug?.devtools ?? false)
   const route = useRoute()
   const dimensions = useTerminalDimensions()
   const renderer = useRenderer()
@@ -708,6 +712,7 @@ function App() {
   })
 
   onMount(() => {
+    resetRoute()
     batch(() => {
       if (args.agent) local.agent.set(args.agent)
       if (args.model) {
@@ -962,6 +967,7 @@ function App() {
         category: "Agent",
         slash: { name: "models" },
         run: () => {
+          setRoute({ auto: false })
           dialog.replace(() => <DialogModel />)
         },
       },
@@ -1082,6 +1088,24 @@ function App() {
           ))
         },
         category: "Integration",
+      },
+      {
+        name: "milkman.credits",
+        title: "Credits",
+        category: "Integration",
+        slash: { name: "credits" },
+        run: () => {
+          dialog.replace(() => <DialogCredits />)
+        },
+      },
+      {
+        name: "milkman.route",
+        title: "Route and fallback",
+        category: "Integration",
+        slash: { name: "route" },
+        run: () => {
+          dialog.replace(() => <DialogRoute />)
+        },
       },
       ...(app.highlights?.length
         ? [
@@ -1505,6 +1529,7 @@ function App() {
         <box flexGrow={1} minWidth={0} flexDirection="column">
           <Show when={plugins.ready() && !resolving()}>
             <box flexGrow={1} minHeight={0} flexDirection="column">
+              <MilkmanStatus />
               <Show when={tabsVisible() && !tabsVertical()}>
                 <SessionTabs />
               </Show>

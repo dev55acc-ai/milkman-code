@@ -71,7 +71,7 @@ test("a startup prompt sent to --session is not resubmitted by a later home view
   expect(run.prompts[0]).toEqual({ sessionID: "ses_resume", text: "STARTUP_ONCE" })
 
   setup.mockInput.pressKey("F6")
-  await setup.waitForFrame((frame) => frame.includes("Demo Model") && !frame.includes("STARTUP_ONCE"))
+  await setup.waitForFrame((frame) => frame.includes("Ask for a change, or type /") && !frame.includes("STARTUP_ONCE"))
   await setup.mockInput.typeText("NEXT_PROMPT")
   await setup.waitForFrame((frame) => frame.includes("NEXT_PROMPT"))
   setup.mockInput.pressEnter()
@@ -89,7 +89,7 @@ test("a home startup prompt is submitted once and not refilled by a later home v
   expect(run.prompts[0]?.text).toBe("HOME_ONCE")
 
   setup.mockInput.pressKey("F6")
-  await setup.waitForFrame((frame) => frame.includes("Demo Model") && !frame.includes("HOME_ONCE"))
+  await setup.waitForFrame((frame) => frame.includes("Ask for a change, or type /") && !frame.includes("HOME_ONCE"))
   await setup.mockInput.typeText("NEXT_PROMPT")
   await setup.waitForFrame((frame) => frame.includes("NEXT_PROMPT"))
   setup.mockInput.pressEnter()

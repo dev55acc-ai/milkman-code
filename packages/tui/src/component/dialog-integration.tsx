@@ -50,6 +50,8 @@ import {
 } from "../util/form"
 
 const INTEGRATION_PRIORITY: Record<string, number> = {
+  milkman: -2,
+  openrouter: -1,
   opencode: 0,
   "opencode-go": 1,
   "google-ai-plan": 2,

@@ -1,6 +1,7 @@
 import { define, type Context } from "@opencode/plugin/effect/plugin"
 import { Effect, Option, Schema } from "effect"
 import { HttpClient, HttpClientRequest, HttpClientResponse } from "effect/http"
+import { Money } from "@opencode/schema/money"
 import { App } from "../../app.js"
 import { Integration } from "../../integration.js"
 import { Model } from "../../model.js"
@@ -17,6 +18,7 @@ export const baseURL = "https://milkmaninc.com/api/v1"
 const keyEnv = "MILKMAN_API_KEY"
 const baseURLEnv = "MILKMAN_BASE_URL"
 const defaultModelID = "auto"
+const byokModelID = "openai/gpt-6.3-astra"
 /** Smart-router models that stay listed even after `GET /models` answers. `auto` is the default. */
 const routerModels = [
   { id: "auto", name: "MilkMan Auto" },
@@ -28,8 +30,15 @@ const routerIDs = new Set<string>(routerModels.map((model) => model.id))
 
 const RemoteModel = Schema.Struct({
   id: Schema.NonEmptyString,
+  name: Schema.optional(Schema.String),
   context_length: Schema.optional(Schema.NullOr(Schema.Finite)),
   max_model_len: Schema.optional(Schema.NullOr(Schema.Finite)),
+  pricing: Schema.optional(
+    Schema.Struct({
+      prompt: Schema.optional(Schema.Union([Schema.String, Schema.Finite])),
+      completion: Schema.optional(Schema.Union([Schema.String, Schema.Finite])),
+    }),
+  ),
 })
 type RemoteModel = typeof RemoteModel.Type
 const ModelsResponse = Schema.Struct({ data: Schema.Array(Schema.Unknown) })
@@ -39,7 +48,8 @@ const decodeModel = Schema.decodeUnknownOption(RemoteModel)
  * Built-in OpenAI-compatible provider for MilkMan AI.
  * One plugin, so upstream catalog refreshes do not have to know about it.
  * `MILKMAN_API_KEY` or `milkman auth login` supplies the key. `MILKMAN_BASE_URL` overrides the API root.
- * `GET {baseURL}/models` adds discovered models beside the smart-router defaults.
+ * `GET {baseURL}/models` is public and adds discovered models and prices beside the smart-router defaults.
+ * When `MILKMAN_API_KEY` is unset and `OPENROUTER_API_KEY` is set, the default model is OpenRouter `openai/gpt-6.3-astra`.
  */
 export function make(origin?: string) {
   return define({
@@ -50,7 +60,7 @@ export function make(origin?: string) {
 
       yield* ctx.integration.transform((editor) => {
         editor.update(integrationID, (integration) => {
-          integration.name = "MilkMan"
+          integration.name = "MilkMan AI"
         })
         editor.method.update({
           integrationID,
@@ -64,8 +74,8 @@ export function make(origin?: string) {
           info: {
             id: providerID,
             integrationID,
-            name: "MilkMan",
-            activation: "auto",
+            name: "MilkMan AI",
+            activation: "enabled",
             package: modelPackage,
             settings: { baseURL: resolveBaseURL(origin), provider: "milkman" },
           },
@@ -74,18 +84,29 @@ export function make(origin?: string) {
       })
 
       yield* ctx.model.transform((editor) => {
-        if (editor.default.get() || !editor.get(providerID, defaultModelID)) return
+        const current = editor.default.get()
+        const milkmanAuto = current?.providerID === providerID && current.modelID === defaultModelID
+        if (current && !milkmanAuto) return
+        const milkmanReady = Boolean(process.env[keyEnv])
+        const openrouterReady = Boolean(process.env.OPENROUTER_API_KEY)
+        if (!milkmanReady && openrouterReady && editor.get(Provider.ID.openrouter, byokModelID)) {
+          editor.default.set(Provider.ID.openrouter, byokModelID)
+          return
+        }
+        if (current) return
+        if (!editor.get(providerID, defaultModelID)) return
         editor.default.set(providerID, defaultModelID)
       })
 
       const discover = Effect.fn("MilkmanPlugin.discover")(function* () {
         const key = yield* readKey(ctx)
-        if (!key) return
         const root = yield* endpoint(origin)
+        // Core tests refuse the public network. An explicit origin, base URL, or key still discovers.
+        if (!key && root === baseURL && process.argv.some((arg) => /\.test\.[cm]?[jt]sx?$/.test(arg))) return
         const listed = yield* fetchModels(http, ctx.app, root, key)
         if (listed.length === 0) return
         const models = catalog(listed)
-        const fingerprint = models.map((model) => `${model.id}:${model.limit.context}`).join("\n")
+        const fingerprint = models.map((model) => `${model.id}:${model.limit.context}:${model.cost[0]?.input ?? ""}`).join("\n")
         if (fingerprint === state.fingerprint) return
         state.fingerprint = fingerprint
         state.models = models
@@ -112,25 +133,54 @@ export function resolveBaseURL(origin?: string) {
 }
 
 function catalog(listed: readonly RemoteModel[] = []) {
-  const discovered = new Map(listed.map((item) => [item.id, item]))
+  const discovered = new Map(listed.map((item) => [stripProvider(item.id), item]))
   const routers = routerModels.map((item) => withContext(named(item.id, item.name), discovered.get(item.id)))
-  const extras = listed.filter((item) => !routerIDs.has(item.id)).map((item) => remoteModel(item))
+  const extras = listed
+    .filter((item) => !routerIDs.has(stripProvider(item.id)))
+    .map((item) => remoteModel({ ...item, id: stripProvider(item.id) }))
   return [...routers, ...extras]
 }
 
 function named(id: string, name: string) {
   const modelID = Model.ID.make(id)
-  return { ...Model.Info.default(providerID, modelID), name, modelID }
+  return {
+    ...Model.Info.default(providerID, modelID),
+    name,
+    modelID,
+    // Available-model lists sort by release time. Keep the router ahead of catalog defaults.
+    time: { released: routerIDs.has(id) ? 4_000_000_000_000 - routerModels.findIndex((item) => item.id === id) : 0 },
+  }
 }
 
 function remoteModel(item: RemoteModel) {
-  return withContext(named(item.id, item.id), item)
+  return withContext(named(item.id, item.name || item.id), item)
 }
 
 function withContext(model: Model.Info, item: RemoteModel | undefined) {
   const context = positive(item?.context_length) ?? positive(item?.max_model_len)
-  if (!context) return model
-  return { ...model, limit: { ...model.limit, context } }
+  const cost = price(item?.pricing)
+  return {
+    ...model,
+    ...(context ? { limit: { ...model.limit, context } } : {}),
+    ...(cost ? { cost: [cost] } : {}),
+  }
+}
+
+function price(pricing: RemoteModel["pricing"]) {
+  const input = perMillion(pricing?.prompt)
+  const output = perMillion(pricing?.completion)
+  if (input === undefined || output === undefined) return undefined
+  return {
+    input: Money.USDPerMillionTokens.make(input),
+    output: Money.USDPerMillionTokens.make(output),
+    cache: { read: Money.USDPerMillionTokens.zero, write: Money.USDPerMillionTokens.zero },
+  }
+}
+
+function perMillion(value: string | number | undefined) {
+  const amount = typeof value === "string" ? Number(value) : value
+  if (typeof amount !== "number" || !Number.isFinite(amount) || amount < 0) return undefined
+  return amount * 1_000_000
 }
 
 function positive(value: number | null | undefined) {
@@ -140,6 +190,10 @@ function positive(value: number | null | undefined) {
 
 function trimSlash(url: string) {
   return url.replace(/\/+$/, "")
+}
+
+function stripProvider(id: string) {
+  return id.startsWith("milkman/") ? id.slice("milkman/".length) : id
 }
 
 const endpoint = Effect.fnUntraced(function* (origin: string | undefined) {
@@ -160,15 +214,13 @@ function readKey(ctx: Context) {
   })
 }
 
-function fetchModels(http: HttpClient.HttpClient, app: App.Info, root: string, key: string) {
+function fetchModels(http: HttpClient.HttpClient, app: App.Info, root: string, key: string | undefined) {
+  const request = HttpClientRequest.get(`${root}/models`).pipe(
+    HttpClientRequest.acceptJson,
+    HttpClientRequest.setHeader("User-Agent", App.useragent(app)),
+  )
   return http
-    .execute(
-      HttpClientRequest.get(`${root}/models`).pipe(
-        HttpClientRequest.acceptJson,
-        HttpClientRequest.setHeader("User-Agent", App.useragent(app)),
-        HttpClientRequest.setHeader("Authorization", `Bearer ${key}`),
-      ),
-    )
+    .execute(key ? request.pipe(HttpClientRequest.setHeader("Authorization", `Bearer ${key}`)) : request)
     .pipe(
       Effect.flatMap(HttpClientResponse.schemaBodyJson(ModelsResponse)),
       Effect.map((page) =>

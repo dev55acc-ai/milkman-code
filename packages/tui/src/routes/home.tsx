@@ -1,7 +1,8 @@
-import { productHost, productName } from "@opencode/util/brand"
 import { Prompt, type PromptRef } from "../component/prompt"
 import { createEffect, createMemo, createSignal, onMount, Show, untrack } from "solid-js"
-import { Logo } from "../component/logo"
+import { PhosphorComputer } from "../component/phosphor-computer"
+import { SessionPreview } from "../component/session-preview"
+import { PHOSPHOR_HEIGHT, PHOSPHOR_WIDTH } from "../phosphor/computer"
 import { useArgs } from "../context/args"
 import { useRouteData } from "../context/route"
 import { usePromptRef } from "../context/prompt"
@@ -16,9 +17,13 @@ import { useTheme } from "../context/theme"
 import { useUpdateNotification } from "../context/update-notification"
 import { useExit } from "../context/exit"
 import { FadeInText } from "../component/fade-in-text"
+import { MilkmanFooter, showPhosphor } from "../component/milkman-status"
+import { abbreviateHome } from "../util/path-format"
+import { useTuiPaths } from "../context/runtime"
+import { useDialog } from "../ui/dialog"
 
 const placeholder = {
-  normal: ["Fix a TODO in the codebase", "What is the tech stack of this project?", "Fix broken tests"],
+  normal: ["Ask for a change, or type /"],
   shell: ["ls -la", "git status", "pwd"],
 }
 
@@ -33,17 +38,20 @@ export function Home() {
   const data = useData()
   const location = useLocation()
   const dimensions = useTerminalDimensions()
-  const theme = useTheme()
-  const [logoWidth, setLogoWidth] = createSignal(0)
-  // Global MCP elicitations can arrive without a session route, so keep them reachable from Home.
+  const paths = useTuiPaths()
+  const dialog = useDialog()
   const currentLocation = () => route.location ?? data.location.default()
+  const locationLabel = () => {
+    const current = currentLocation()
+    const directory = abbreviateHome(current.directory, paths.home)
+    const branch = data.location.vcs.info(current)?.branch.current
+    return branch ? `${directory}:${branch}` : directory
+  }
   const forms = createMemo(() => data.session.form.list("global", currentLocation()) ?? [])
+  const showComputer = () =>
+    dialog.stack.length === 0 && showPhosphor(dimensions().width, dimensions().height, PHOSPHOR_WIDTH, PHOSPHOR_HEIGHT)
   let sent = false
 
-  // Track only the route location and (when absent) the default location; location.set
-  // reads other signals internally and tracking them would re-assert the route location
-  // after the user overrides it with /cd. Copy the fields: navigating Home to Home reconciles
-  // the route's location object in place, so tracking the object alone misses the change.
   createEffect(() => {
     const target = { ...currentLocation() }
     untrack(() => location.set(target))
@@ -70,7 +78,6 @@ export function Home() {
     untrack(() => composer.set(prompt))
   })
 
-  // Wait for everything submit needs before auto-submitting --prompt; it runs once.
   createEffect(() => {
     const r = ref()
     const text = startup()
@@ -87,35 +94,24 @@ export function Home() {
     <>
       <box
         flexGrow={1}
-        alignItems="center"
+        flexDirection="row"
         paddingLeft={dimensions().width < 44 ? 1 : 2}
         paddingRight={dimensions().width < 44 ? 1 : 2}
       >
-        <box flexGrow={1} minHeight={0} />
-        <box height={3} minHeight={0} flexShrink={1} />
-        <box
-          flexShrink={0}
-          onSizeChange={function () {
-            setLogoWidth(this.width)
-          }}
-        >
-          <Logo />
+        <box flexGrow={1} minWidth={0} flexDirection="column">
+          <SessionPreview />
+          <UpdateNotification />
+          <box width="100%" zIndex={1000} flexShrink={0} position="relative">
+            <Prompt ref={bind} placeholders={placeholder} disabled={forms().length > 0} hideFooter hideMetadata />
+          </box>
         </box>
-        <box flexShrink={0} alignItems="center" marginTop={1}>
-          <text fg={theme.text.base} selectable={false}>
-            {productName}
-          </text>
-          <text fg={theme.text.muted} selectable={false}>
-            {productHost}
-          </text>
-        </box>
-        <box height={1} flexShrink={0} />
-        <UpdateNotification width={logoWidth()} />
-        <box width="100%" maxWidth={75} zIndex={1000} paddingTop={1} flexShrink={0} position="relative">
-          <Prompt ref={bind} placeholders={placeholder} disabled={forms().length > 0} />
-        </box>
-        <box flexGrow={1} minHeight={0} />
+        <Show when={showComputer()}>
+          <box flexShrink={0} flexDirection="column" justifyContent="flex-end" paddingBottom={1} paddingLeft={1} paddingRight={3}>
+            <PhosphorComputer />
+          </box>
+        </Show>
       </box>
+      <MilkmanFooter location={locationLabel()} />
       <box width="100%" flexShrink={0}>
         <Slot path="home.footer" />
       </box>
@@ -135,7 +131,7 @@ export function Home() {
   )
 }
 
-function UpdateNotification(props: { width: number }) {
+function UpdateNotification() {
   const update = useUpdateNotification()
   const exit = useExit()
   const theme = useTheme()
@@ -155,9 +151,6 @@ function UpdateNotification(props: { width: number }) {
             <box
               flexShrink={0}
               flexDirection="row"
-              justifyContent="center"
-              width={props.width}
-              maxWidth="100%"
               gap={1}
               backgroundColor={hovered() ? theme.background.action.primary.hovered : undefined}
               onMouseOver={() => setHovered(true)}

@@ -26,6 +26,9 @@ export function PromptMetadataRow(props: {
   const [measured, setMeasured] = createSignal<number>()
   const layout = createMemo(() => {
     if (props.mode === "shell") return { agent: props.agent ?? "Shell", model: "" }
+    if (props.provider === "MilkMan AI" || props.provider === "milkman") {
+      return { agent: "Build", model: props.model || "MilkMan Auto" }
+    }
     return promptMetadataLayout({
       width: measured() ?? Math.max(0, dimensions().width - (dimensions().width < 44 ? 9 : 13)),
       terminalWidth: dimensions().width,
@@ -61,7 +64,7 @@ export function PromptMetadataRow(props: {
         </Show>
         <Show when={props.mode === "normal" && layout().model}>
           <box flexDirection="row" gap={1} flexGrow={1} flexShrink={1} minWidth={0}>
-            <Show when={layout().agent}>
+            <Show when={layout().agent && props.provider !== "MilkMan AI" && props.provider !== "milkman"}>
               <text fg={fade(theme.text.muted, props.modelAlpha)}>·</text>
             </Show>
             <text

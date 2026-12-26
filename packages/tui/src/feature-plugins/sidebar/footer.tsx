@@ -27,7 +27,7 @@ export function SidebarOnboarding(props: { context: Plugin.Context; sessionID: s
     <Show when={showOnboarding()}>
       <box
         id="sidebar.footer.getting-started"
-        backgroundColor={props.context.theme.background.raised.high}
+        backgroundColor={props.context.theme.background.base}
         paddingTop={1}
         paddingBottom={1}
         paddingLeft={2}

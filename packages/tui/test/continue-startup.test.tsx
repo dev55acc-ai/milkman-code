@@ -124,7 +124,7 @@ test("--continue with empty history keeps the startup prompt on home without cre
   await using setup = run.setup
 
   await setup.ready
-  const frame = await setup.waitForFrame((text) => text.includes("Demo Model") && text.includes("EMPTY_PROMPT"))
+  const frame = await setup.waitForFrame((text) => text.includes("EMPTY_PROMPT"))
   expect(frame).not.toContain("Unexpected server error")
   expect(frame).not.toContain("Session not found")
   expect(run.invalid).toEqual([])
@@ -151,7 +151,7 @@ test.each(["list", "fork"] as const)(
 
     await setup.ready
     const frame = await setup.waitForFrame(
-      (text) => text.includes("Demo Model") && text.includes("RECOVER_PROMPT") && text.includes("500"),
+      (text) => text.includes("RECOVER_PROMPT") && text.includes("500"),
     )
     expect(frame).toContain("RECOVER_PROMPT")
     expect(run.invalid).toEqual([])

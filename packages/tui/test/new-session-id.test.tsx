@@ -67,7 +67,7 @@ test("the first new session uses the launch session ID and later ones mint their
   await using setup = run.setup
 
   await setup.ready
-  await setup.waitForFrame((frame) => frame.includes("Demo Model"))
+  await setup.waitForFrame((frame) => frame.includes("Ask for a change, or type /"))
   await setup.mockInput.typeText("hello")
   setup.mockInput.pressEnter()
   await setup.waitForFrame(() => run.prompts.length === 1)
@@ -88,7 +88,7 @@ test("a failed first create keeps the launch session ID for the retry", async ()
   await using setup = run.setup
 
   await setup.ready
-  await setup.waitForFrame((frame) => frame.includes("Demo Model"))
+  await setup.waitForFrame((frame) => frame.includes("Ask for a change, or type /"))
   await setup.mockInput.typeText("hello 中文")
   setup.mockInput.pressEnter()
   await setup.waitForFrame((frame) => frame.includes("Creating a session failed") && frame.includes("hello"))
