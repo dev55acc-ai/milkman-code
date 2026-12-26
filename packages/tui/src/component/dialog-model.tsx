@@ -16,7 +16,11 @@ import { DialogFreeModels } from "./dialog-model-free"
 import { FavoriteMarker, ModelDetail, isFreeModel, prioritizeFavorites, sortModelOptions } from "./model-options"
 import { Spinner } from "./spinner"
 
-const signInDefaults = new Map([["google-ai-plan", { modelID: "gemini-helium", variant: "high" }]])
+const signInDefaults = new Map([
+  ["google-ai-plan", { modelID: "gemini-helium", variant: "high" }],
+  ["milkman", { modelID: "auto", variant: "" }],
+  ["openrouter", { modelID: "openai/gpt-6.3-astra", variant: "" }],
+])
 
 function modelPrice(model: ModelInfo) {
   if (isFreeModel(model)) return "Free"

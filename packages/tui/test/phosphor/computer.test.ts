@@ -1,31 +1,52 @@
 import { expect, test } from "bun:test"
-import { PHOSPHOR_HEIGHT, PHOSPHOR_WIDTH, phosphorFrame, phosphorLines } from "../../src/phosphor/computer"
+import {
+  PHOSPHOR_FPS,
+  PHOSPHOR_HEIGHT,
+  PHOSPHOR_WIDTH,
+  phosphorFrame,
+  phosphorLines,
+} from "../../src/phosphor/computer"
 import { showPhosphor } from "../../src/component/milkman-status"
 
-test("draws the violet computer silhouette from the approved grid", () => {
+test("draws a sparse orbit from crisp phosphor glyphs", () => {
   const still = phosphorLines(0, false)
   expect(still).toHaveLength(PHOSPHOR_HEIGHT)
   expect(still.every((line) => line.length === PHOSPHOR_WIDTH)).toBe(true)
-  expect(still.join("")).toMatch(/[0-9a-f]/)
-  expect(still.join("")).not.toMatch(/[░▒▓█▀▄]/)
-  const widths = still.map((line) => line.trimEnd().length - line.search(/\S|$/))
-  const monitor = Math.max(...widths.slice(1, 11))
-  const stand = Math.min(...widths.slice(11, 13).filter((width) => width > 0))
-  const keyboard = Math.max(...widths.slice(13, 17))
-  expect(stand).toBeLessThan(monitor)
-  expect(keyboard).toBeGreaterThan(stand)
+  expect(PHOSPHOR_HEIGHT).toBeGreaterThanOrEqual(5)
+  expect(PHOSPHOR_HEIGHT).toBeLessThanOrEqual(7)
+  expect(PHOSPHOR_FPS).toBeGreaterThanOrEqual(8)
+  expect(PHOSPHOR_FPS).toBeLessThanOrEqual(10)
+  const drawn = still.join("")
+  expect(drawn).toMatch(/[.:*o+]/)
+  expect(drawn).not.toMatch(/[0-9a-f░▒▓█▀▄]/)
+  expect(drawn.replace(/[ .: *o+\n]/g, "").length).toBe(0)
 })
 
-test("hides the computer before it can collide with the transcript", () => {
+test("hides the orbit before it can collide with the transcript", () => {
   expect(showPhosphor(140, 44, PHOSPHOR_WIDTH, PHOSPHOR_HEIGHT)).toBe(true)
+  expect(showPhosphor(100, 30, PHOSPHOR_WIDTH, PHOSPHOR_HEIGHT)).toBe(false)
   expect(showPhosphor(80, 44, PHOSPHOR_WIDTH, PHOSPHOR_HEIGHT)).toBe(false)
-  expect(showPhosphor(140, 24, PHOSPHOR_WIDTH, PHOSPHOR_HEIGHT)).toBe(false)
+  expect(showPhosphor(140, 12, PHOSPHOR_WIDTH, PHOSPHOR_HEIGHT)).toBe(false)
 })
 
-test("shimmers and scrambles glyphs across ticks", () => {
+test("orbits glyphs to new cells instead of scrambling in place", () => {
   const first = phosphorFrame(0, true)
   const later = phosphorFrame(4, true)
-  const changed = first.some((row, y) => row.some((cell, x) => cell.glyph !== later[y]![x]!.glyph || cell.glow !== later[y]![x]!.glow))
-  expect(changed).toBe(true)
+  const moved = first.some((row, y) =>
+    row.some((cell, x) => cell.glyph !== " " && later[y]![x]!.glyph !== cell.glyph),
+  )
+  expect(moved).toBe(true)
+  const start = findGlyph(first, "o")
+  const next = findGlyph(later, "o")
+  expect(start).toBeDefined()
+  expect(next).toBeDefined()
+  expect(next).not.toEqual(start)
   expect(phosphorLines(0, false)).toEqual(phosphorLines(9, false))
 })
+
+function findGlyph(frame: ReturnType<typeof phosphorFrame>, glyph: string) {
+  for (const [y, row] of frame.entries()) {
+    const x = row.findIndex((cell) => cell.glyph === glyph)
+    if (x >= 0) return { x, y }
+  }
+}

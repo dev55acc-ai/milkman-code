@@ -22,14 +22,12 @@ export function MilkmanStatus() {
     <Show when={dimensions().height >= 16}>
       <box
         width="100%"
-        height={2}
+        height={1}
         flexShrink={0}
         flexDirection="row"
         paddingLeft={2}
         paddingRight={2}
         gap={2}
-        border={["bottom"]}
-        borderColor={theme.border.base}
       >
         <text fg={theme.text.base} wrapMode="none">
           <b>milkman-code</b>
@@ -50,14 +48,6 @@ export function MilkmanStatus() {
         <text fg={theme.text.base} wrapMode="none">
           {credits.loading ? "…" : formatCredits(credits() ?? { kind: "unconfigured", message: "" })}
         </text>
-        <Show when={wide()}>
-          <text fg={theme.text.muted} wrapMode="none">
-            Site
-          </text>
-          <text fg={theme.text.muted} wrapMode="none">
-            Dashboard
-          </text>
-        </Show>
       </box>
     </Show>
   )
@@ -67,13 +57,11 @@ export function MilkmanFooter(props: { location: string }) {
   const theme = useTheme()
   const dimensions = useTerminalDimensions()
   const commands = () => dimensions().width >= 40
-  const stats = () => dimensions().width >= 140
   const label = () => {
-    const text = `${props.location} · Preview, replies are simulated`
-    const reserved = stats() ? 52 : commands() ? 20 : 4
+    const reserved = commands() ? 20 : 4
     const budget = Math.max(12, dimensions().width - reserved)
-    if (text.length <= budget) return text
-    return `${text.slice(0, budget - 1)}…`
+    if (props.location.length <= budget) return props.location
+    return `${props.location.slice(0, budget - 1)}…`
   }
   return (
     <box width="100%" height={1} flexShrink={0} paddingLeft={2} paddingRight={2} flexDirection="row" justifyContent="space-between">
@@ -82,7 +70,7 @@ export function MilkmanFooter(props: { location: string }) {
       </text>
       <Show when={commands()}>
         <text fg={theme.text.muted} wrapMode="none">
-          {stats() ? "ctrl+p commands   8,412 tokens   $0.100 this session" : "ctrl+p commands"}
+          ctrl+p commands
         </text>
       </Show>
     </box>
@@ -90,5 +78,5 @@ export function MilkmanFooter(props: { location: string }) {
 }
 
 export function showPhosphor(width: number, height: number, artWidth: number, artHeight: number) {
-  return width >= artWidth + 72 && height >= artHeight + 8
+  return width >= Math.max(110, artWidth + 72) && height >= artHeight + 8
 }
