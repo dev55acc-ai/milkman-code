@@ -45,9 +45,9 @@ pub fn route_changed(tui: &Tui) {
         return;
     }
     let title = match &*tui.route() {
-        Route::Home => "MilkMan Code".to_owned(),
+        Route::Home => opencode_util::brand::PRODUCT_NAME.to_owned(),
         Route::Session { .. } => session_title(session.as_ref().and_then(|(_, title)| title.as_deref())),
-        Route::Plugin { name, .. } => format!("MM | {name}"),
+        Route::Plugin { name, .. } => format!("{} | {name}", opencode_util::brand::TITLE_PREFIX),
     };
     tui.title.set(tui, title);
 }
@@ -85,15 +85,15 @@ fn enabled(tui: &Tui) -> bool {
     crate::features::system_commands::title_enabled(&tui.config().info)
 }
 
-/// "MilkMan Code" without a title or with a fallback title; otherwise "MM | " and the title cut to 40 characters.
+/// Product name without a title or with a fallback title; otherwise the title prefix and the title cut to 40 characters.
 fn session_title(title: Option<&str>) -> String {
     match title {
-        None => "MilkMan Code".to_owned(),
-        Some(title) if is_fallback(title) => "MilkMan Code".to_owned(),
+        None => opencode_util::brand::PRODUCT_NAME.to_owned(),
+        Some(title) if is_fallback(title) => opencode_util::brand::PRODUCT_NAME.to_owned(),
         Some(title) if title.chars().count() > 40 => {
-            format!("MM | {}…", title.chars().take(37).collect::<String>())
+            format!("{} | {}…", opencode_util::brand::TITLE_PREFIX, title.chars().take(37).collect::<String>())
         }
-        Some(title) => format!("MM | {title}"),
+        Some(title) => format!("{} | {title}", opencode_util::brand::TITLE_PREFIX),
     }
 }
 

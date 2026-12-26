@@ -1,7 +1,6 @@
 import { define, type Context } from "@opencode/plugin/effect/plugin"
 import { Effect, Option, Schema } from "effect"
 import { HttpClient, HttpClientRequest, HttpClientResponse } from "effect/http"
-import { productName } from "@opencode/util/brand"
 import { App } from "../../app.js"
 import { Integration } from "../../integration.js"
 import { Model } from "../../model.js"
@@ -15,7 +14,17 @@ const integrationID = Integration.ID.make("milkman")
 const modelPackage = "@opencode/ai/providers/openai-compatible"
 /** OpenAI-compatible MilkMan API, including `GET /models`. */
 export const baseURL = "https://milkmaninc.com/api/v1"
-const envName = "MILKMAN_API_KEY"
+const keyEnv = "MILKMAN_API_KEY"
+const baseURLEnv = "MILKMAN_BASE_URL"
+const defaultModelID = "auto"
+/** Smart-router models that stay listed even after `GET /models` answers. `auto` is the default. */
+const routerModels = [
+  { id: "auto", name: "MilkMan Auto" },
+  { id: "code-max", name: "MilkMan Code Max" },
+  { id: "fast", name: "MilkMan Fast" },
+  { id: "free", name: "MilkMan Free" },
+] as const
+const routerIDs = new Set<string>(routerModels.map((model) => model.id))
 
 const RemoteModel = Schema.Struct({
   id: Schema.NonEmptyString,
@@ -29,7 +38,8 @@ const decodeModel = Schema.decodeUnknownOption(RemoteModel)
 /**
  * Built-in OpenAI-compatible provider for MilkMan AI.
  * One plugin, so upstream catalog refreshes do not have to know about it.
- * `MILKMAN_API_KEY` or `milkman auth login` supplies the key. `GET {baseURL}/models` replaces the fallback models.
+ * `MILKMAN_API_KEY` or `milkman auth login` supplies the key. `MILKMAN_BASE_URL` overrides the API root.
+ * `GET {baseURL}/models` adds discovered models beside the smart-router defaults.
  */
 export function make(origin?: string) {
   return define({
@@ -46,7 +56,7 @@ export function make(origin?: string) {
           integrationID,
           method: { type: "key", label: "MilkMan API key" },
         })
-        editor.method.update({ integrationID, method: { type: "env", names: [envName] } })
+        editor.method.update({ integrationID, method: { type: "env", names: [keyEnv] } })
       })
 
       yield* ctx.provider.transform((providers) => {
@@ -57,10 +67,15 @@ export function make(origin?: string) {
             name: "MilkMan",
             activation: "auto",
             package: modelPackage,
-            settings: { baseURL: trimSlash(origin ?? baseURL), provider: "milkman" },
+            settings: { baseURL: resolveBaseURL(origin), provider: "milkman" },
           },
-          models: state.models?.length ? state.models : fallbackModels(),
+          models: state.models?.length ? state.models : catalog(),
         })
+      })
+
+      yield* ctx.model.transform((editor) => {
+        if (editor.default.get() || !editor.get(providerID, defaultModelID)) return
+        editor.default.set(providerID, defaultModelID)
       })
 
       const discover = Effect.fn("MilkmanPlugin.discover")(function* () {
@@ -69,7 +84,7 @@ export function make(origin?: string) {
         const root = yield* endpoint(origin)
         const listed = yield* fetchModels(http, ctx.app, root, key)
         if (listed.length === 0) return
-        const models = listed.map((item) => remoteModel(item))
+        const models = catalog(listed)
         const fingerprint = models.map((model) => `${model.id}:${model.limit.context}`).join("\n")
         if (fingerprint === state.fingerprint) return
         state.fingerprint = fingerprint
@@ -88,8 +103,19 @@ export function make(origin?: string) {
 
 export const MilkmanPlugin = make()
 
-function fallbackModels() {
-  return [named("milkman", productName), named("milkman-fast", "MilkMan Fast")]
+/** Configured URL, then a test origin, then `MILKMAN_BASE_URL`, then the public MilkMan API. */
+export function resolveBaseURL(origin?: string) {
+  if (origin) return trimSlash(origin)
+  const env = process.env[baseURLEnv]
+  if (typeof env === "string" && env.length > 0) return trimSlash(env)
+  return baseURL
+}
+
+function catalog(listed: readonly RemoteModel[] = []) {
+  const discovered = new Map(listed.map((item) => [item.id, item]))
+  const routers = routerModels.map((item) => withContext(named(item.id, item.name), discovered.get(item.id)))
+  const extras = listed.filter((item) => !routerIDs.has(item.id)).map((item) => remoteModel(item))
+  return [...routers, ...extras]
 }
 
 function named(id: string, name: string) {
@@ -98,8 +124,11 @@ function named(id: string, name: string) {
 }
 
 function remoteModel(item: RemoteModel) {
-  const model = named(item.id, item.id)
-  const context = positive(item.context_length) ?? positive(item.max_model_len)
+  return withContext(named(item.id, item.id), item)
+}
+
+function withContext(model: Model.Info, item: RemoteModel | undefined) {
+  const context = positive(item?.context_length) ?? positive(item?.max_model_len)
   if (!context) return model
   return { ...model, limit: { ...model.limit, context } }
 }
@@ -117,7 +146,7 @@ const endpoint = Effect.fnUntraced(function* (origin: string | undefined) {
   const settings = yield* configuredSettings(providerID)
   const configured = settings?.baseURL
   if (typeof configured === "string" && configured.length > 0) return trimSlash(configured)
-  return trimSlash(origin ?? baseURL)
+  return resolveBaseURL(origin)
 })
 
 function readKey(ctx: Context) {
@@ -125,7 +154,7 @@ function readKey(ctx: Context) {
     const { credential } = yield* activeCredential(ctx, integrationID)
     if (credential?.type === "key" && credential.key) return credential.key
     if (credential?.type === "oauth" && credential.access) return credential.access
-    const env = process.env[envName]
+    const env = process.env[keyEnv]
     if (env) return env
     return undefined
   })

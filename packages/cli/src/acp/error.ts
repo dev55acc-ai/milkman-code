@@ -1,5 +1,6 @@
 import { RequestError } from "@agentclientprotocol/sdk"
 import { Schema } from "effect"
+import { productName } from "../brand"
 
 export class SessionNotFoundError extends Schema.TaggedError<SessionNotFoundError>()("ACPSessionNotFoundError", {
   sessionId: Schema.String,
@@ -118,18 +119,19 @@ export function toRequestError(error: Error): RequestError {
       return RequestError.invalidParams({ methodId: error.methodId }, `unknown auth method: ${error.methodId}`)
     case "ACPInvalidRequestError":
       return RequestError.invalidParams(error.field ? { field: error.field } : {}, error.message)
-    case "ACPServiceFailureError":
-      return RequestError.internalError(
-        {
-          ...(error.service ? { service: error.service } : {}),
-          ...(error.errorName ? { errorName: error.errorName } : {}),
-          ...(error.status !== undefined ? { status: error.status } : {}),
-          ...(error.retryAfterMs !== undefined ? { retryAfterMs: error.retryAfterMs } : {}),
-        },
-        error.safeMessage,
-      )
+    case "ACPServiceFailureError": {
+      const data = {
+        ...(error.service ? { service: error.service } : {}),
+        ...(error.errorName ? { errorName: error.errorName } : {}),
+        ...(error.status !== undefined ? { status: error.status } : {}),
+        ...(error.retryAfterMs !== undefined ? { retryAfterMs: error.retryAfterMs } : {}),
+      }
+      if (error.service === "session" && error.errorName === "provider.quota")
+        return new RequestError(-32003, error.safeMessage, data)
+      return RequestError.internalError(data, error.safeMessage)
+    }
     case "ACPServerUnavailableError":
-      return RequestError.internalError({ errorName: "ServerUnavailable" }, "MilkMan Code server is unavailable")
+      return RequestError.internalError({ errorName: "ServerUnavailable" }, `${productName} server is unavailable`)
   }
   const exhaustive: never = error
   return exhaustive

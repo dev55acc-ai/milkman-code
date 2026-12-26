@@ -1,5 +1,6 @@
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
+pub mod brand;
 pub mod bundle;
 pub mod busy;
 pub mod dl;

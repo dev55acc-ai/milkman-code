@@ -1,4 +1,4 @@
-//! Settled styling for side tab sections (#2707): 12 pt spacing between sections, faint neutral
+//! Settled styling for side tab sections (#2707): 18 pt spacing between sections, faint neutral
 //! wash and strong hairline ring on picked tab pills, and fixture scenes for adjacent sections and
 //! multi-picked tabs.
 
@@ -6,7 +6,7 @@ use super::*;
 use crate::shell::navigation::row::{Design, Shown};
 use crate::tabs::sections::model::{Lines, SectionStyle};
 
-/// Settled section style: 12 pt clear spacing around Whisper headers, and rows one or two lines
+/// Settled section style: 18 pt clear spacing around quiet section headers, and rows one or two lines
 /// tall as Show on row asks (Recent's designs, `navigation/row/design.rs`).
 pub(crate) fn section_style(s: &App) -> SectionStyle {
     let shown = shown(s);
@@ -21,12 +21,14 @@ pub(super) fn shown(s: &App) -> Shown {
 
 /// Where a row stands in the list: `over` flies above the others (its section was just made);
 /// `hidden` hides the in-list slot while the `SURFACE_POPOVER` drag/settle overlay draws it;
-/// `bare` drops the project avatar under a project group's header, which already names it.
+/// `bare` drops the project avatar under a project group's header, which already names it;
+/// `moved`: it was in another section (or out of one) when the list last drew, outside a drag.
 #[derive(Clone, Copy, Default)]
 pub(super) struct Place {
     pub over: bool,
     pub hidden: bool,
     pub bare: bool,
+    pub moved: bool,
 }
 
 /// A picked tab's neutral wash colour.

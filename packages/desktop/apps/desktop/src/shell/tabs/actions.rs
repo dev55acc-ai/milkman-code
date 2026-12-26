@@ -315,13 +315,16 @@ impl App {
     }
 
     pub(crate) fn status_from_marks(&self, id: &str, marks: crate::session::meta::status::Marks) -> Option<TabStatus> {
+        let open = matches!(&*self.route, Route::Session { server, id: open } if server == crate::servers::runtime::active(self) && open == id);
+        self.status_from_marks_as(id, marks, open)
+    }
+
+    /// Session `id`'s mark as if it were open or not (`open`), whatever the route.
+    pub(crate) fn status_from_marks_as(&self, id: &str, marks: crate::session::meta::status::Marks, open: bool) -> Option<TabStatus> {
         if marks.busy {
             return Some(TabStatus::Busy);
         }
-        let here = crate::servers::runtime::active(self);
-        if matches!(&*self.route, Route::Session { server, id: open } if server == here && open == id)
-            && !crate::session_menu::unread::manual(self, here, id)
-        {
+        if open && !crate::session_menu::unread::manual(self, crate::servers::runtime::active(self), id) {
             return None;
         }
         if marks.attention {
@@ -368,8 +371,8 @@ impl App {
                 self.select_tab(&uid, tx);
             } else {
                 // Nothing to go back to: let the landing pick the last tab or a new draft.
-                *self.gestures.home_open = false;
-                tx.settle();
+                crate::start_location::cancel_pending_new_session(self);
+                *self.gestures.home_open = false; tx.settle();
             }
             return false;
         }
@@ -512,6 +515,7 @@ impl App {
     pub(crate) fn select_tab_mode(&mut self, key: &str, mode: crate::session::meta::open::OpenMode, tx: &mut Tx) {
         #[cfg(feature = "frame-profile")]
         let _profile = crate::tab_profile::scope("select_tab");
+        crate::start_location::cancel_pending_new_session(self);
         let Some(tab) = self.tab(key).cloned() else { return self.open_mode(key, mode, tx) };
         crate::tabs::strip_motion::cancel_user_close(self, &tab.uid());
         let changing = self.current_tab().as_deref() != Some(tab.uid().as_str());
@@ -529,9 +533,7 @@ impl App {
         self.pages.set_active(None);
         crate::session::meta::open::arm_draft_side_effects(self, &tab.id, mode, tx);
         let _ = self.show_draft();
-        if changing {
-            crate::shell::memory_reclaim::on_tab_switched(self, None);
-        }
+        if changing { crate::shell::memory_reclaim::on_tab_switched(self, None); }
         if !crate::auto_focus_composer(tx) {
             if rune::Tracked::untracked(&self.composer).focused { self.composer.focused = false; }
         } else if self.fixture_run.stage.is_none() {
@@ -610,7 +612,7 @@ impl App {
                 Some(next) => self.select_tab(&next, tx),
                 None => {
                     self.close_picker(false);
-                    self.go_home(tx);
+                    self.open_home(tx);
                     // Desktop leaves nothing focused on Home after its last tab (`fn-key-tab.close`),
                     // where the closed page's focus would fall to New session.
                     tx.blur();
@@ -733,7 +735,7 @@ impl App {
         }
     }
 
-    fn forget_draft_history(&mut self, draft: &str) {
+    pub(crate) fn forget_draft_history(&mut self, draft: &str) {
         self.sync_history();
         self.nav.forget(|p| matches!(&p.route, Route::Draft(id) if id == draft));
     }
@@ -776,7 +778,7 @@ impl App {
         let order = match self.nav_surface() {
             NavSurface::Sessions => crate::shell::navigation::list::visible_uids(self),
             NavSurface::Tabs => crate::shell::navigation::tabs::visible_uids(self),
-            NavSurface::Narrow => self.tabs.iter().filter(|t| self.tab_in_strip(t)).map(Tab::uid).collect(),
+            NavSurface::Narrow => crate::shell::narrow::nav_order(self),
         };
         crate::tabs::strip_motion::without_closing(self, order)
     }

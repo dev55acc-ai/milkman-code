@@ -36,7 +36,7 @@ MILKMAN_API_KEY=... bash install.sh
 
 ## Authenticate
 
-The built-in `milkman` provider talks to `https://milkmaninc.com/api/v1` (OpenAI-compatible). It reads `MILKMAN_API_KEY` and, once a key is present, loads models from `GET /v1/models`. Until that list answers, MilkMan Code offers the fallback models `milkman` and `milkman-fast`.
+The built-in `milkman` provider talks to `https://milkmaninc.com/api/v1` (OpenAI-compatible). It reads `MILKMAN_API_KEY` and optional `MILKMAN_BASE_URL`. The smart-router models are `milkman/auto` (default), `milkman/code-max`, `milkman/fast`, and `milkman/free`. Once a key is present, MilkMan Code also loads models from `GET /v1/models` and keeps the router models listed beside that catalog.
 
 ```bash
 milkman auth login
@@ -72,4 +72,4 @@ Pushing a `v*` tag runs [`.github/workflows/milkman-release.yml`](./.github/work
 
 ## Upstream
 
-Internal package names stay `@opencode/*` so fixes from `anomalyco/opencode` can be merged onto `dev`. Product copy, the MilkMan provider, the installers, and the release workflow are the fork-specific pieces.
+Internal package names stay `@opencode/*` so fixes from `anomalyco/opencode` can be merged onto `dev`. Product copy lives in `@opencode/util/brand`, `packages/cli/src/brand.ts`, and `opencode_util::brand`. The MilkMan provider is `packages/core/src/plugin/provider/milkman.ts`. Installers and `.github/workflows/milkman-release.yml` are the other fork-specific pieces. Shared files keep a one-line hook or a brand import so later upstream merges stay small.

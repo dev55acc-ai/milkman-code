@@ -142,13 +142,25 @@ if (-not $NoBuild) {
       }
       if ($CaptureDesktopOutDir) {
         $script:opencodeDesktopOutDir = $null
+        $matchedWasmOutDir = $false
         & $runCargo @wrap @CargoArgs --message-format=json-render-diagnostics | ForEach-Object {
           $line = [string]$_
           if ($line.StartsWith('{') -and $line.Contains('"build-script-executed"') -and $line.Contains('opencode-desktop')) {
             try {
               $msg = $line | ConvertFrom-Json
-              if ($msg.reason -eq 'build-script-executed' -and $msg.out_dir -and ([string]$msg.out_dir -match '[/\\]wasm32-unknown-unknown[/\\][^/\\]+[/\\]build[/\\]opencode-desktop-[0-9a-f]+[/\\]out$')) {
-                $script:opencodeDesktopOutDir = [string]$msg.out_dir
+              if ($msg.reason -eq 'build-script-executed' -and $msg.out_dir -and $msg.package_id) {
+                $pkgId = [string]$msg.package_id
+                $outDir = [string]$msg.out_dir
+                # Match exact package_id across Cargo pkgid specs (and legacy format) without
+                # depending on the pre-1.100 build/<pkg>-<hash>/out directory layout.
+                $isDesktop = $pkgId -match '(?:^opencode-desktop |#opencode-desktop(?:@|$)|/opencode-desktop#[0-9])'
+                if ($isDesktop) {
+                  $isWasmOut = ($outDir -match '[/\\]wasm32-unknown-unknown[/\\]') -or (Test-Path -LiteralPath (Join-Path (Join-Path $outDir 'web-plugins') 'index.json') -PathType Leaf)
+                  if ($isWasmOut -or -not $matchedWasmOutDir) {
+                    $script:opencodeDesktopOutDir = $outDir
+                    if ($isWasmOut) { $matchedWasmOutDir = $true }
+                  }
+                }
               }
             } catch {}
           }
@@ -396,7 +408,7 @@ if (-not $NoBuild) {
     }
 
     # 2. Run `wasm-bindgen` on `main.wasm` only so JS glue and snippets stay once in `app.js`.
-    $bindgen = @('--target', 'web', '--keep-lld-exports', '--out-dir', $next, '--out-name', 'app')
+    $bindgen = @('--target', 'web', '--keep-lld-exports', '--no-typescript', '--out-dir', $next, '--out-name', 'app')
     & wasm-bindgen @bindgen $mainStagePath
     if ($LASTEXITCODE) { throw "wasm-bindgen failed ($LASTEXITCODE)" }
 
@@ -539,7 +551,7 @@ fs.writeFileSync(path.join(nextDir, 'split-manifest.json'), JSON.stringify(manif
     Copy-Item -Force -LiteralPath $chunkLoaderSrc -Destination (Join-Path $next 'chunk-loader.js')
     Remove-Item -Recurse -Force $splitStage -ErrorAction SilentlyContinue
   } else {
-    $bindgen = @('--target', 'web', '--out-dir', $next, '--out-name', 'app')
+    $bindgen = @('--target', 'web', '--no-typescript', '--out-dir', $next, '--out-name', 'app')
     & wasm-bindgen @bindgen $wasm
     if ($LASTEXITCODE) { throw "wasm-bindgen failed ($LASTEXITCODE)" }
     if ($wasmOpt) {
@@ -1141,7 +1153,11 @@ console.log(`web brotli: ${count} files, ${raw} -> ${packed} bytes`);
     )
     foreach ($line in $summaryLines) { Write-Host $line }
     if (-not [string]::IsNullOrWhiteSpace($env:GITHUB_STEP_SUMMARY)) {
-      Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Value ($summaryLines -join "`n") -Encoding utf8
+      try {
+        Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Value ($summaryLines -join "`n") -Encoding utf8 -ErrorAction Stop
+      } catch {
+        Write-Warning "Could not append bundle summary to GITHUB_STEP_SUMMARY ('$env:GITHUB_STEP_SUMMARY'): $($_.Exception.Message)"
+      }
     }
 
     $budgetFailures = @()
