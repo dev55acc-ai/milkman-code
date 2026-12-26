@@ -17,10 +17,11 @@ import traceback
 import urllib.request
 
 from mock_server import SID, Mock, provider
-from vt import PLAIN, Tui
+from vt import PLAIN, Tui, width
 
 GOLD, VIOLET, LILAC, GREEN, RED, DIM = 0xE8C872, 0xA884FF, 0xC9B3FF, 0x7FD88F, 0xFF6B6B, 0x8A8371
 CODE_BG, PILL, ADD_BG, DEL_BG, PICK = 0x12101A, 0x241D38, 0x0C2113, 0x2B1013, 0x35294F
+IDENT, STRING, COMMENT, TYPE, CODE, FRAME = 0xF4F4F5, 0x6EE7B7, 0x7C8798, 0x7DD3FC, 0xD8D2C2, 0x8A7A4A
 BOLD, ITALIC = frozenset({1}), frozenset({3})
 
 BIN, MILKMAN = (os.path.abspath(p) for p in sys.argv[1:3])
@@ -93,10 +94,14 @@ class Live:
 
 
 class Attached:
-    def __enter__(self, **size):
+    def __init__(self, **env):
+        self.env = env
+
+    def __enter__(self):
         self.dir = tempfile.TemporaryDirectory()
         self.m = Mock()
-        self.t = Tui([BIN, "--server", self.m.url], env(self.dir.name, OPENCODE_PASSWORD="mock-pass"), cwd=self.dir.name)
+        self.t = Tui([BIN, "--server", self.m.url], env(self.dir.name, OPENCODE_PASSWORD="mock-pass", **{k: v.replace("{url}", self.m.url) for k, v in self.env.items()}), cwd=self.dir.name)
+        self.t.cwd = self.dir.name
         self.t.wait("● LIVE")
         self.t.wait(SID)
         return self.t, self.m
@@ -400,6 +405,27 @@ def one_clear(t):
     assert t.raw.count(b"\x1b[2J") == 1 and t.screen.clears == 1, f"{t.screen.clears} clears"
 
 
+def row_styles(s, text):
+    """The foregrounds and the backgrounds that text is drawn in."""
+    y, x = s.find(text)
+    cells = [s.styles[y][x + i] for i in range(sum(width(c) for c in text)) if s.cells[y][x + i] not in (" ", "")]
+    return {c[0] for c in cells}, {c[1] for c in cells}
+
+
+def fade(color):
+    return sum((color >> n & 255) * 5 // 8 << n for n in (0, 8, 16))
+
+
+def color(s, line, word):
+    """The color of word on the row that holds line."""
+    y, _ = s.find(line)
+    row = "".join(c or "\0" for c in s.cells[y])
+    x = row.index(line) + line.index(word)
+    found = {s.styles[y][x + i][0] for i in range(len(word))}
+    assert len(found) == 1, f"{word!r} in {line!r} has {len(found)} colors"
+    return found.pop()
+
+
 def model_picker():
     """/models: list from the server, live filter, Enter switches and updates the header"""
     with Attached() as (t, m):
@@ -491,7 +517,7 @@ def markdown():
         assert s.lines()[y + 1].startswith(" " * (x + 2)) and s.lines()[y + 1][x + 2] != " ", "a hanging indent"
         assert "1. numbered" in text and "#" not in text and "`" not in text
         y, x = s.find("╭─ rust ─")
-        assert s.look("fn main() { **not bold** }")[1] == CODE_BG and s.lines()[y + 1][x] == "│" and s.lines()[y + 2][x] == "╰"
+        assert row_styles(s, "fn main() { **not bold** }")[1] == {CODE_BG} and s.lines()[y + 1][x] == "│" and s.lines()[y + 2][x] == "╰"
         assert s.styles[y + 1][s.cols - 2][1] == CODE_BG, "the panel is as wide as the text"
         assert "Unclosed **mark and naïve 日本語 text." in text
         for cols in (30, 12, 5, 100):  # the narrow ones only have to survive
@@ -515,13 +541,18 @@ def diffs():
         t.wait("The last turn changed 2 files: +1 -2")
         s = t.screen
         assert "± src/a.rs  +1 -1  modified" in s.text() and "± gone.txt  +0 -1  deleted" in s.text()
-        assert s.look("+new text") == (GREEN, ADD_BG, PLAIN[2]) and s.look("--- old text") == (RED, DEL_BG, PLAIN[2])
-        assert s.look("@@ -1,3 +1,3 @@ fn a")[0] == VIOLET and s.look(" same line")[0] == DIM
+        # The sign keeps the color of the change, and the code has its own.
+        fg, bg = row_styles(s, "+new text")
+        assert fg == {GREEN, IDENT} and bg == {ADD_BG}, (fg, bg)
+        fg, bg = row_styles(s, "--- old text")
+        assert fg == {RED, CODE, IDENT} and bg == {DEL_BG}, (fg, bg)
+        assert s.look("@@ -1,3 +1,3 @@ fn a")[0] == VIOLET and s.look(" same line")[0] == fade(IDENT)
+        assert s.look("-bye") == (RED, DEL_BG, PLAIN[2]), "a .txt file has no language"
         assert "index 1..2" not in s.text() and "+++ b/" not in s.text()
         t.send("/clear\redit\r")
         t.wait("✗ shell  make")  # it exited with 2
         assert "✓ edit  src/main.rs  +2 -1" in s.text() and "✓ write  big.txt  +40 -0" in s.text()
-        assert s.look("-    old();") == (RED, DEL_BG, PLAIN[2]) and s.look("+    more();") == (GREEN, ADD_BG, PLAIN[2])
+        assert row_styles(s, "-    old();") == ({RED, IDENT, CODE}, {DEL_BG}) and row_styles(s, "+    more();") == ({GREEN, IDENT, CODE}, {ADD_BG})
         assert "… 30 more lines  Ctrl-O shows all" in s.text() and "Exit code: 2" in s.text() and "line 25" not in s.text()
         t.send("\x0f")
         t.wait("+line 39")
@@ -696,9 +727,342 @@ def live_work():
         one_clear(t)
 
 
+def highlighting():
+    """syntax colors in Rust, TypeScript, Python, JSON and diff fences, the same streamed, wrapped and resized"""
+    with Attached() as (t, m):
+        t.resize(100, 50)
+        t.send("code\r")
+        t.wait("let plain = 42;")
+        t.wait(lambda: t.screen.lines()[-1].startswith(" ready"), 3, "the end")
+        want = [
+            ("// count the words", "// count the words", COMMENT),
+            ("fn count(text: &str) -> Option<usize> {", "fn", VIOLET),
+            ("fn count(text: &str) -> Option<usize> {", "count", IDENT),
+            ("fn count(text: &str) -> Option<usize> {", "str", TYPE),
+            ("fn count(text: &str) -> Option<usize> {", "Option", TYPE),
+            ("let total = 42; /* a note", "42", GOLD),
+            ("let total = 42; /* a note", "/* a note", COMMENT),
+            ("that goes on */ let c = 'x';", "that goes on */", COMMENT),
+            ("that goes on */ let c = 'x';", "let", VIOLET),
+            ("that goes on */ let c = 'x';", "'x'", STRING),
+            ('println!("hi {}", MAX_SIZE);', "println!", TYPE),
+            ('println!("hi {}", MAX_SIZE);', '"hi {}"', STRING),
+            ('println!("hi {}", MAX_SIZE);', "MAX_SIZE", GOLD),
+            ("const answer: number = await load(`a ${b}`); // done", "const", VIOLET),
+            ("const answer: number = await load(`a ${b}`); // done", "number", TYPE),
+            ("const answer: number = await load(`a ${b}`); // done", "await", VIOLET),
+            ("const answer: number = await load(`a ${b}`); // done", "`a ${b}`", STRING),
+            ("const answer: number = await load(`a ${b}`); // done", "// done", COMMENT),
+            ("def area(r=1.5):", "def", VIOLET),
+            ("def area(r=1.5):", "1.5", GOLD),
+            ('"""Doc', '"""Doc', STRING),
+            ('string"""', 'string"""', STRING),
+            ("return None", "None", GOLD),
+            ('{"name": "milk", "size": 12, "ok": true}', '"name"', TYPE),
+            ('{"name": "milk", "size": 12, "ok": true}', '"milk"', STRING),
+            ('{"name": "milk", "size": 12, "ok": true}', "12", GOLD),
+            ('{"name": "milk", "size": 12, "ok": true}', "true", GOLD),
+            ("-return nil", "-", RED),
+            ("-return nil", "return", VIOLET),
+            ('+return "new"', "+", GREEN),
+            ('+return "new"', '"new"', STRING),
+            ("let plain = 42;", "let plain = 42;", CODE),
+        ]
+        s = t.screen
+        for line, word, wanted in want:
+            got = color(s, line, word)
+            assert got == wanted, f"{word!r} in {line!r} is {got:06x}, not {wanted:06x}"
+        assert row_styles(s, '+return "new"')[1] == {ADD_BG} and row_styles(s, "-return nil")[1] == {DEL_BG}
+        whole = (s.cells, s.styles)
+        t.resize(20, 50)
+        t.pump(0.2)
+        text = "".join(v[5:] for v in s.lines()).replace(" ", "")
+        assert "thatgoeson*/letc='x';" in text and 'println!("hi{}",MAX_SIZE);' in text, s.text()
+        t.resize(100, 50)
+        t.wait(lambda: s.cells[:-1] == whole[0][:-1] and s.styles[:-1] == whole[1][:-1], 3, "the same picture after a resize")
+        return f"{len(want)} tokens"
+
+
+def tables():
+    """Markdown tables: box borders line up, gold header, alignment, wrapping, and any width"""
+    with Attached() as (t, m):
+        t.send("table\r")
+        t.wait("After | it.")
+        t.wait(lambda: t.screen.lines()[-1].startswith(" ready"), 3, "the end")
+        s = t.screen
+
+        def box():
+            y, x = s.find("┌")
+            rows = []
+            while s.cells[y][x] in "┌│├└":
+                rows.append(s.cells[y][x:])
+                y += 1
+            bars = [i for i, c in enumerate(rows[0]) if c in "┌┬┐"]
+            for r in rows:
+                assert [i for i, c in enumerate(r) if c and c in "┌┬┐├┼┤└┴┘│"] == bars, "crooked:\n" + s.text()
+            assert "".join(rows[-1]).strip().strip("└┘").replace("┴", "").strip("─") == "", s.text()
+            return ["".join(r).rstrip() for r in rows]
+
+        rows = box()
+        assert len(rows) == 6 and rows[0].count("┬") == 2 and rows[2].count("┼") == 2 and rows[5].count("┴") == 2, rows
+        assert s.look("Model") == (GOLD, 0, BOLD) and s.look("Notes") == (GOLD, 0, BOLD) and s.look("┌")[0] == FRAME
+        assert s.look("fast")[2] == BOLD and s.look("a|b") == (LILAC, PILL, PLAIN[2]), rows
+        assert "│  $0.10 │" in rows[3] and "│ $12.00 │" in rows[4] and "│ 日本語 │" in rows[4], rows
+        assert "Before it." in s.text() and "**" not in s.text() and "---" not in s.text()
+        t.resize(50, 30)
+        t.wait(lambda: "long note that" in s.text() and "narrow " in s.text(), 3, "the wrapped note")
+        rows = box()
+        assert len(rows) > 7 and max(sum(width(c) for c in r) for r in rows) <= 46 and rows[4].startswith("├"), rows
+        for cols in (30, 12, 5, 1, 100):
+            t.resize(cols, 30)
+            t.pump(0.1)
+            assert t.p.poll() is None, cols
+        assert len(box()) == 6
+
+
+def swarm():
+    """subagents: live badge, /swarm tree with states, Enter opens a transcript, Backspace, Esc and /swarm go back"""
+    with Attached() as (t, m):
+        s = t.screen
+        t.send("swarm\r")
+        t.wait("◆ 3 agents")
+        assert s.look("◆")[0] == VIOLET and s.look("3 agents") == (GOLD, 0, BOLD) and "3 agents" in s.lines()[0]
+        t.send("/swarm\r")
+        t.wait("Read the fixtures")
+        text = s.text()
+        for want in ("main", "├─ explore  Map the parser", "└─ general  Write the tests", "   └─ explore  Read the fixtures"):
+            assert want in text, f"{want!r} isn't in\n{text}"
+        assert text.count("● running") == 4, text
+        m.child_done("ses_kid3", ok=False)
+        t.wait("✗ error")
+        t.wait("◆ 2 agents")
+        t.send("\x1b[B\r")
+        t.wait("Found three so far.")
+        text = s.text()
+        assert "> Find every parser entry point." in text and "Splitting the work" not in text, text
+        assert "↳ explore" in s.lines()[0] and "ses_kid1" in s.lines()[0] and "Esc back to the main session" in text
+        m.event("session.text.delta", sessionID="ses_kid1", assistantMessageID="msg_k", ordinal=0, delta="Live from the child")
+        t.wait("Live from the child")
+        m.event("permission.asked", id="per_k", sessionID="ses_kid2", action="shell", resources=["ls"])
+        t.wait("wants to use shell: ls")  # a sibling's question reaches every transcript
+        t.pump(0.4)
+        t.send("1")
+        t.wait(lambda: "POST /api/session/ses_kid2/permission/per_k/reply" in m.log, 3, "the answer")
+        t.send("\x7f")
+        t.wait("> swarm")
+        assert "ses_mock" in s.lines()[0] and "Found three" not in s.text() and "↳" not in s.text(), s.text()
+        for back in ("\x1b", "/swarm\r"):
+            t.send("\x07")  # Ctrl-G
+            t.wait("Enter open its transcript")
+            t.send("parser\r")
+            t.wait("Found three so far.")
+            t.send("draft\x7f\x7f\x7f\x7f\x7f")
+            t.pump(0.1)
+            assert "ses_kid1" in s.lines()[0], "Backspace that deletes text must not leave"
+            t.send(back)
+            t.wait("> swarm")
+        m.child_done("ses_kid1")
+        t.wait("◆ 1 agent")
+        m.child_done("ses_kid2")
+        t.wait(lambda: "◆" not in s.lines()[0], 3, "the badge to go")
+        m.drop()  # the tree comes back from GET /api/session?parentID=
+        t.wait(lambda: m.log.count("GET /api/event") == 2, 5, "a reconnect")
+        t.wait("● LIVE")
+        t.send("\x07")
+        t.wait("Write the tests")
+        t.wait(lambda: s.text().count("○ idle") == 2 and s.text().count("✗ error") == 1, 3, "the finished ones")
+        t.send("\x07")
+        t.wait(lambda: "Esc close" not in s.text(), 3, "Ctrl-G to close it")
+        assert any(v.startswith("GET /api/session?") and f"parentID={SID}" in v for v in m.log)
+        one_clear(t)
+
+
+def agents():
+    """/agent: primary agents from the server, the active one marked, switching by list, by name and for /new"""
+    with Attached() as (t, m):
+        s = t.screen
+        t.send("/agent\r")
+        t.wait("Plans without changing files")
+        text = s.text()
+        assert "● Build" in text and "Explore" not in text and "Title" not in text, text
+        t.send("pla")
+        t.wait("1 of 2")
+        t.send("\r")
+        t.wait("Now working with the plan agent.")
+        assert m.bodies[-1] == {"agent": "plan"} and f"POST /api/session/{SID}/agent" in m.log
+        assert " plan " in s.lines()[0]
+        t.send("/agent\r")
+        t.wait("● Plan")
+        t.send("\x1b")
+        t.wait(lambda: "Esc close" not in s.text(), 3, "Esc")
+        t.send("/agent build\r")
+        t.wait("Now working with the build agent.")
+        assert m.bodies[-1] == {"agent": "build"}
+        t.send("/agent plan\r")
+        t.wait(lambda: m.bodies[-1] == {"agent": "plan"}, 3, "the switch")
+        t.send("/new\r")
+        t.wait("ses_new1")
+        assert m.creates[-1]["agent"] == "plan", m.creates
+        one_clear(t)
+
+
+def mentions():
+    """@ lists files of the folder, filters as you type, inserts with Tab or Enter, and attaches them"""
+    with Attached() as (t, m):
+        s, root = t.screen, t.cwd
+        for path in ("src/parser.rs", "src/lexer.rs", "src/日本 x.md", "docs/parser.md", "node_modules/parser.js", ".git/parser", "target/parser.o"):
+            os.makedirs(os.path.dirname(f"{root}/{path}"), exist_ok=True)
+            open(f"{root}/{path}", "w").close()
+        line = lambda: s.lines()[-2][3:]
+        t.send("a@b ")
+        t.pump(0.1)
+        assert "src/lexer.rs" not in s.text(), "an address isn't a mention"
+        t.send("look at @")
+        t.wait("src/lexer.rs")
+        text = s.text()
+        assert "node_modules" not in text and ".git/" not in text and "target/" not in text and "4 of 4 files" in text, text
+        t.send("PARS")
+        t.wait("2 of 4 files")
+        assert s.look("parser.md")[:2] == (GOLD, PICK) and "lexer" not in s.text()
+        t.send("\x1b[B")
+        t.wait(lambda: s.look("parser.rs")[1] == PICK, 3, "Down")
+        t.send("\t")
+        t.wait(lambda: line() == "a@b look at @src/parser.rs", 3, "the path")
+        assert "of 4 files" not in s.text() and t.cursor()[0] == 3 + 27
+        t.send("and @x.m")
+        t.wait("1 of 4 files")
+        t.send("\r")
+        t.wait(lambda: line() == "a@b look at @src/parser.rs and @src/日本 x.md", 3, "the second path")
+        assert m.bodies == [], "Enter chose a file and must not send"
+        t.send("@lex")
+        t.wait("1 of 4 files")
+        t.send("\x1b")
+        t.wait(lambda: "of 4 files" not in s.text(), 3, "Esc")
+        t.send("er")
+        t.pump(0.1)
+        assert "of 4 files" not in s.text(), "a dismissed list stays closed"
+        t.send("\x17\r")
+        t.wait(lambda: m.bodies, 3, "the prompt")
+        assert m.bodies[0].strip() == "a@b look at @src/parser.rs and @src/日本 x.md", m.bodies
+        files = m.files[0]
+        assert [f["name"] for f in files] == ["src/parser.rs", "src/日本 x.md"], files
+        assert files[0]["uri"] == "file://" + os.path.realpath(root) + "/src/parser.rs" and files[1]["uri"].endswith("/src/%E6%97%A5%E6%9C%AC%20x.md")
+        for f in files:
+            a, b = f["mention"]["start"], f["mention"]["end"]
+            assert m.bodies[0][a:b] == f["mention"]["text"] == "@" + f["name"]
+        one_clear(t)
+
+
+def connecting():
+    """/connect: the key shows as dots only, reaches the key route, and never the screen, argv or history"""
+    with Attached() as (t, m):
+        s, key = t.screen, "sk-or-S3cret\"k"
+        t.send("/connect openrouter\r")
+        t.wait("API key for openrouter")
+        t.send(key[:6])
+        t.wait("••••••")
+        t.send(f"\x1b[200~{key[6:]}\n\x1b[201~")
+        t.wait("•" * len(key))
+        assert "•" * (len(key) + 1) not in s.text()
+        with open(f"/proc/{t.p.pid}/cmdline") as f:
+            assert "S3c" not in f.read()
+        t.send("\r")
+        t.wait("Saved your key for openrouter.")
+        assert m.keys == [("openrouter", {"key": key})] and "POST /api/integration/openrouter/connect/key" in m.log
+        t.send("/connect nope\r")
+        t.wait("API key for nope")
+        t.send("sk-S3cret\r")
+        t.wait("Your key wasn't saved: Integration not found: nope.")
+        t.send("/connect strict\r")
+        t.wait("API key for strict")
+        t.send("sk-S3cret\r")
+        t.wait("the server answered HTTP 400")
+        t.send("/connect milkman\r")
+        t.wait("API key for milkman")
+        t.send("sk-S3cret\x15ab\x1b")
+        t.wait(lambda: "API key for milkman" not in s.text(), 3, "Esc")
+        t.send("/connect list\r")
+        t.wait("● connected")
+        assert "> " in s.text() and "MilkMan AI" in s.lines()[4] and "Only SSO" not in s.text(), s.text()
+        t.send("\r")
+        t.wait("API key for milkman")
+        t.send("\x03")
+        assert len(m.keys) == 1
+        t.send("\x1b[A")
+        t.pump(0.2)
+        assert b"S3c" not in t.raw and b"sk-" not in t.raw, "the key reached the terminal"
+        t.send("\x15/connect openrouter sk-typed\r")
+        t.wait("Don't type a key after the command")
+        t.send("\x1b[A")
+        t.wait(lambda: s.lines()[-2].strip() == "> /connect list", 3, "a history without the key")
+        one_clear(t)
+
+
+def credits():
+    """/credits: session use at once, then the balance from a background request; typing never waits"""
+    for key, want in (("mm_live_ok", "MilkMan balance: $12.35"), ("mm_live_bad", "MilkMan doesn't accept"), ("", "Start with MILKMAN_API_KEY set")):
+        with Attached(MILKMAN_API_KEY=key, MILKMAN_BASE_URL="{url}/v1") as (t, m):
+            t.send("/credits\r")
+            t.wait("This session: $0.0000")
+            slowest = 0
+            if key:
+                t.wait(lambda: m.account, 5, "the request")
+                for i in range(1, 11):
+                    t.send("x")
+                    slowest = max(slowest, t.wait(lambda: t.screen.lines()[-2] == " > " + "x" * i, 2, "the echo"))
+                assert "MilkMan balance" not in t.screen.text() and "accept" not in t.screen.text(), "the reply came before the typing"
+                assert m.account == ["Bearer " + key]
+                echo = slowest
+            t.wait(want)
+            one_clear(t)
+            assert t.children() == [], "curl is still here"
+    return f"slowest echo {echo * 1000:.1f} ms while it waits"
+
+
+def live_swarm():
+    """real milkman serve: a subagent in the badge and /swarm, /agent, a mention with its file, /connect"""
+    with Live() as l:
+        t, s = l.t, l.t.screen
+        with open(f"{l.work}/notes.md", "w") as f:
+            f.write("the secret word is marzipan\n")
+        t.send("/agent\r")
+        t.wait("● Build", 20)
+        t.send("plan\r")
+        t.wait("Now working with the plan agent.")
+        t.send("/agent build\r")
+        t.wait("Now working with the build agent.")
+        t.send("read @note\t")
+        t.wait("> read @notes.md")
+        t.send("\r")
+        t.wait("The real engine streamed this.", 40)
+        t.wait(lambda: s.lines()[-1].startswith(" ready"), 20, "the end")
+        assert any("marzipan" in v for v in l.llm.asked), "the file didn't reach the model"
+        t.send("delegate it\r")
+        t.wait("◆ 1 agent", 40)
+        t.send("/swarm\r")
+        t.wait("└─ explore  Look around")
+        t.send("\x1b[B\r")
+        t.wait("> Look at everything", 20)
+        assert "↳ explore" in s.lines()[0], s.text()
+        t.wait("The real engine streamed this.", 40)
+        t.send("\x7f")
+        t.wait("> delegate it", 20)
+        t.wait(lambda: "◆" not in s.lines()[0], 40, "the subagent to finish")
+        t.send("/connect openrouter\r")
+        t.wait("API key for openrouter")
+        t.send("sk-or-not-a-key\r")
+        t.wait("Saved your key for openrouter.")
+        t.send("/connect list\r")
+        t.wait("● connected", 20)
+        assert "MilkMan AI" in s.text() and "OpenRouter" in s.text(), s.text()
+        assert b"not-a-key" not in t.raw
+        one_clear(t)
+
+
 for test in (live, live_reply, no_clears, editing, resizing, streaming, flood, scrolling, stopping,
              permissions, failures, hostile, server_dies, no_orphans, model_picker, session_picker,
-             markdown, diffs, hotkeys, forms, resync, small_windows, live_work):
+             markdown, diffs, hotkeys, forms, resync, small_windows, live_work, highlighting, tables,
+             swarm, agents, mentions, connecting, credits, live_swarm):
     if len(sys.argv) < 4 or test.__name__ in sys.argv[3:]:
         check(test)
 print(f"{sum(results)} of {len(results)} terminal checks passed")

@@ -186,6 +186,7 @@ void server_check(int64_t now) {
 
 /* Close the lease and wait, then use SIGTERM, then SIGKILL. */
 void rt_server_stop(void) {
+    fetch_stop();
     pid_t pid = child;
     if (!pid) return;
     shut(&lease);

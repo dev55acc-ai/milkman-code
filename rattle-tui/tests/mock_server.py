@@ -28,6 +28,9 @@ class Mock(ThreadingHTTPServer):
         self.sessions = {SID: {"title": "First session", "messages": []}}
         self.asks, self.forms, self.diffs, self.active = [], [], [], {}
         self.children = []
+        self.files = []  # attachments of each prompt
+        self.keys = []  # provider keys that were saved
+        self.account = []  # Authorization headers of balance requests
         self.created = 0
         self.creates = []
         self.down = False  # refuse the event stream
@@ -100,6 +103,16 @@ class Mock(ThreadingHTTPServer):
                 self.event("session.text.delta", delta=MARKDOWN[i : i + 7], **m)
             time.sleep(0.2)
             self.event("session.text.ended", text=MARKDOWN, **m)
+        elif text in ("code", "table"):
+            whole = CODE if text == "code" else TABLE
+            for i in range(0, len(whole), 5):
+                self.event("session.text.delta", delta=whole[i : i + 5], **m)
+                time.sleep(0.002)
+            time.sleep(0.2)
+            self.event("session.text.ended", text=whole, **m)
+        elif text == "swarm":
+            self.swarm()
+            return
         elif text == "question":
             self.ask_form()
         elif text == "cut off":
@@ -148,6 +161,33 @@ class Mock(ThreadingHTTPServer):
         self.reply.wait(10)
         self.event("form.replied", id="frm_1", sessionID=SID, answer={})
 
+    def child(self, sid, agent, title, parent=SID):
+        """A subagent starts, as the subagent tool of the real server does it."""
+        self.sessions[sid] = {"title": title, "messages": [], "agent": agent}
+        self.children.append({"id": sid, "parentID": parent, "agent": agent, "title": title, "time": {"created": len(self.children), "updated": 1, "busy": 5}})
+        self.active[sid] = {"type": "running"}
+        self.event("session.created", sessionID=sid, parentID=parent, agent=agent, title=title)
+        self.event("session.execution.started", sessionID=sid)
+
+    def child_done(self, sid, ok=True):
+        self.active.pop(sid)
+        row = next(c for c in self.children if c["id"] == sid)
+        row["time"]["idle"] = 9
+        row["outcome"] = "succeeded" if ok else "failed"
+        if ok:
+            self.event("session.execution.succeeded", sessionID=sid)
+        else:
+            self.event("session.execution.failed", sessionID=sid, error={"type": "x", "message": "out of road"})
+
+    def swarm(self):
+        self.active = {SID: {"type": "running"}}
+        self.event("session.text.delta", assistantMessageID="msg_a", ordinal=0, delta="Splitting the work up.")
+        self.child("ses_kid1", "explore", "Map the parser")
+        self.child("ses_kid2", "general", "Write the tests")
+        self.child("ses_kid3", "explore", "Read the fixtures", parent="ses_kid2")
+        self.add("user", "ses_kid1", text="Find every parser entry point.")
+        self.add("assistant", "ses_kid1", content=[{"type": "text", "text": "Found three so far."}])
+
     def cut_off(self):
         """Lose the stream mid-reply, finish the turn meanwhile, then come back."""
         # The live part has the id that the stored message gets.
@@ -171,6 +211,51 @@ class Mock(ThreadingHTTPServer):
         n = int(query["limit"][0])
         return {"data": newest[at : at + n], "cursor": {"next": str(at + n)}}
 
+
+CODE = '''```rust
+// count the words
+fn count(text: &str) -> Option<usize> {
+    let total = 42; /* a note
+    that goes on */ let c = 'x';
+    println!("hi {}", MAX_SIZE);
+}
+```
+
+```ts
+const answer: number = await load(`a ${b}`); // done
+```
+
+```python
+def area(r=1.5):
+    """Doc
+    string"""
+    return None
+```
+
+```json
+{"name": "milk", "size": 12, "ok": true}
+```
+
+```diff
+--- a/x.go
++++ b/x.go
+@@ -1 +1 @@
+-return nil
++return "new"
+```
+
+```text
+let plain = 42;
+```'''
+
+TABLE = r"""Before it.
+
+| Model | Price | Notes |
+| :--- | ---: | --- |
+| **fast** | $0.10 | `a\|b` is cheap |
+| 日本語 | $12.00 | a long note that has to wrap once the window is narrow |
+
+After | it."""
 
 MARKDOWN = """# Big plan
 
@@ -206,11 +291,32 @@ class Handler(BaseHTTPRequestHandler):
         s = self.server
         body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
         s.log.append(f"{self.command} {self.path}")
+        if self.path == "/v1/me":  # the account API, which has its own key
+            s.account.append(self.headers.get("Authorization"))
+            time.sleep(0.6)
+            return self.answer(200, {"email": "a@b.c", "credit_balance_usd": 12.345678}) if s.account[-1] == "Bearer mm_live_ok" else self.answer(401, {"error": {"message": "Invalid API key."}})
         if self.headers.get("Authorization") != s.auth:
             return self.answer(401, {"message": "Unauthorized"})
         s.directories.add(self.headers.get("x-opencode-directory"))
         if self.path == "/api/info":
             return self.answer(200, {"version": "mock", "pid": 1, "urls": [], "paths": {"tmp": "/tmp"}})
+        if self.path == "/api/agent":
+            agents = [("build", "Build", "primary", False, "Does the work"), ("explore", "Explore", "subagent", False, "Looks around"),
+                      ("title", "Title", "primary", True, None), ("plan", "Plan", "primary", False, "Plans without changing files")]
+            return self.answer(200, {"data": [{"id": i, "name": n, "mode": k, "hidden": h, "description": d} for i, n, k, h, d in agents]})
+        if self.path == "/api/integration":
+            rows = [{"id": f"p{i}", "name": f"Provider {i}", "methods": [{"type": "key"}], "connections": []} for i in range(50)]
+            rows.append({"id": "sso", "name": "Only SSO", "methods": [{"type": "oauth"}], "connections": []})
+            rows.append({"id": "milkman", "name": "MilkMan AI", "methods": [{"type": "env"}, {"type": "key"}], "connections": [{"type": "env"}]})
+            return self.answer(200, {"data": rows})
+        if self.path.startswith("/api/integration/"):
+            name = self.path.split("/")[3]
+            if name == "nope":
+                return self.answer(404, {"message": "Integration not found: nope"})
+            if name == "strict":
+                return self.answer(400, {"message": f"bad key {json.loads(body)['key']}"})
+            s.keys.append((name, json.loads(body)))
+            return self.answer(204)
         if self.path == "/api/event":
             return self.answer(503) if s.down else self.events()
         path, _, query = self.path.partition("?")
@@ -224,7 +330,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.answer(200, {"data": {"id": sid, "model": model, "location": {"directory": "/a b"}}})
         if path == "/api/session":
             if "null" not in query["parentID"]:
-                return self.answer(200, {"data": s.children})
+                (parent,) = query["parentID"]
+                return self.answer(200, {"data": [c for c in s.children if c.get("parentID", parent) == parent][::-1]})
             assert query["directory"] == ["/a b"], query
             rows = [{"id": k, "title": v["title"], "time": {"updated": (time.time() - 7300) * 1000}} for k, v in s.sessions.items()]
             return self.answer(200, {"data": rows})
@@ -240,7 +347,9 @@ class Handler(BaseHTTPRequestHandler):
             return self.answer(200, s.page_of(path.split("/")[3], query))
         if path.startswith("/api/session/") and path.count("/") == 3:
             tokens = {"input": 5, "output": 6, "reasoning": 0, "cache": {"read": 0, "write": 0}}
-            return self.answer(200, {"data": {"id": path.split("/")[3], "cost": 0.5, "tokens": tokens}})
+            sid = path.split("/")[3]
+            known = {k: s.sessions[sid][k] for k in ("title", "agent") if s.sessions.get(sid, {}).get(k)}
+            return self.answer(200, {"data": {"id": sid, "cost": 0.5, "tokens": tokens, **known}})
         if self.path == "/api/model":
             many = [{"id": f"m{i}", "providerID": "mock", "name": f"Model {i}", "limit": {"context": 200000}, "cost": [{"input": 3, "output": 15}]} for i in range(500)]
             many.append({"id": "vendor/model-x", "providerID": "mock", "name": "Model X", "cost": [{"input": 0, "output": 0}]})
@@ -248,6 +357,7 @@ class Handler(BaseHTTPRequestHandler):
         if self.path.endswith("/prompt"):
             text = json.loads(body)["text"]
             s.bodies.append(text)
+            s.files.append(json.loads(body).get("files"))
             if text == "refuse":
                 return self.answer(409, {"message": "session is archived"})
             self.answer(200, {"data": {"id": s.add("user", text=text), "sessionID": SID, "type": "user"}})
@@ -260,7 +370,7 @@ class Handler(BaseHTTPRequestHandler):
             s.bodies.append(json.loads(body))
             s.reply.set()
             return self.answer(204)
-        if self.path.endswith("/model"):
+        if self.path.endswith("/model") or self.path.endswith("/agent"):
             s.bodies.append(json.loads(body))
             return self.answer(204)
         self.answer(404)
@@ -304,6 +414,8 @@ class Provider(BaseHTTPRequestHandler):
         ]
     }
 
+    CALLS["delegate it"] = [("subagent", {"agent": "explore", "description": "Look around", "prompt": "Look at everything"})]
+
     def next_call(self, asked):
         """The tool this prompt calls next, judging by the results so far."""
         messages = asked["messages"]
@@ -320,6 +432,7 @@ class Provider(BaseHTTPRequestHandler):
 
     def do_POST(self):
         asked = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)))
+        self.server.asked.append(json.dumps(asked["messages"]))
         call = self.next_call(asked) if asked.get("tools") else None
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
@@ -335,6 +448,8 @@ class Provider(BaseHTTPRequestHandler):
             self.wfile.write(b"data: [DONE]\n\n")
             self.close_connection = True
             return
+        if "Look at everything" in self.server.asked[-1] and "delegate it" not in self.server.asked[-1]:
+            time.sleep(2)  # long enough to be seen at work
         for w in self.WORDS:
             c = {**base, "choices": [{"index": 0, "delta": {"role": "assistant", "content": w}, "finish_reason": None}]}
             self.wfile.write(f"data: {json.dumps(c)}\n\n".encode())
@@ -347,6 +462,8 @@ class Provider(BaseHTTPRequestHandler):
 
 def provider():
     s = ThreadingHTTPServer(("127.0.0.1", 0), Provider)
+    s.asked = []
+    s.handle_error = lambda *a: None  # the server is killed in mid-request
     s.daemon_threads = True
     threading.Thread(target=s.serve_forever, daemon=True).start()
     return s

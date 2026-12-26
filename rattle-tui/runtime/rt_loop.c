@@ -111,11 +111,13 @@ static void read_wake(void) {
 /* Wait up to timeout_ms (negative: no limit) and queue whatever happened.
  * Returns 1 when events are waiting. */
 int32_t rt_poll(int32_t timeout_ms) {
-    struct pollfd fds[4 + RT_MAX_CONNS];
+    struct pollfd fds[5 + RT_MAX_CONNS];
     int slots[RT_MAX_CONNS];
     fds[0] = (struct pollfd){STDIN_FILENO, POLLIN, 0};
     fds[1] = (struct pollfd){rt_wake_fd(), POLLIN, 0};
     int n = 2 + server_pollfds(fds + 2, 2);
+    int curl = n;
+    n += fetch_pollfd(fds + n);
     int web = n;
     n += http_pollfds(fds + n, slots, RT_MAX_CONNS);
 
@@ -131,13 +133,15 @@ int32_t rt_poll(int32_t timeout_ms) {
     if (got > 0) {
         if (fds[0].revents) read_input();
         if (fds[1].revents) read_wake();
-        for (int i = 2; i < web; i++)
+        for (int i = 2; i < curl; i++)
             if (fds[i].revents) server_ready(fds[i].fd);
+        if (curl < web && fds[curl].revents) fetch_ready();
         for (int i = web; i < n; i++)
             if (fds[i].revents) http_ready(slots[i - web], fds[i].revents);
     }
     now = rt_now_ms();
     http_check_deadlines(now);
     server_check(now);
+    fetch_reap();
     return first != NULL;
 }

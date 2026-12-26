@@ -1,5 +1,5 @@
 //! A list over the transcript: move with the arrows, type to filter, Enter to
-//! choose, Esc to leave. The model and session pickers are both this.
+//! choose, Esc to leave. Every picker is this.
 
 use crate::ffi;
 use crate::input::Composer;
@@ -11,6 +11,9 @@ use crate::theme;
 pub enum Pick {
     Models,
     Sessions,
+    Agents,
+    Swarm,
+    Keys,
 }
 
 pub struct Item {
@@ -18,6 +21,7 @@ pub struct Item {
     pub name: String,
     pub about: String,  // dim, after the name
     pub detail: String, // at the right edge
+    pub tone: u32,      // its color
     pub here: bool,     // the one in use
 }
 
@@ -74,6 +78,21 @@ impl Modal {
             }
             i += 1;
         }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.items.is_empty()
+    }
+
+    /// Show newer items, and stay on the same one.
+    pub fn refresh(&mut self, items: Vec<Item>) {
+        let on = self.shown.get(self.at).map(|i| self.items[*i].value.clone());
+        let top = self.top;
+        self.fill(items, "");
+        if let Some(i) = self.shown.iter().position(|i| Some(&self.items[*i].value) == on.as_ref()) {
+            self.at = i;
+        }
+        self.top = top;
     }
 
     fn refilter(&mut self) {
@@ -140,7 +159,12 @@ impl Modal {
     /// Draw inside rows y to y + room. Returns where the cursor goes.
     pub fn draw(&mut self, cols: usize, y: usize, room: usize) -> Option<(usize, usize)> {
         let w = if cols > MAX_W + 4 { MAX_W } else if cols > 24 { cols - 4 } else { cols };
-        let h = if room > MAX_H { MAX_H } else { room };
+        // A short list that doesn't grow gets a box of its own size.
+        let most = match self.pick {
+            Pick::Swarm | Pick::Agents if self.items.len() + 5 < MAX_H => self.items.len() + 5,
+            _ => MAX_H,
+        };
+        let h = if room > most { most } else { room };
         if h < 5 || w < 12 {
             return None;
         }
@@ -160,6 +184,9 @@ impl Modal {
         let title = match self.pick {
             Pick::Models => " Models ",
             Pick::Sessions => " Sessions ",
+            Pick::Agents => " Agents ",
+            Pick::Swarm => " Swarm ",
+            Pick::Keys => " Add a key for ",
         };
         let edge = "─".repeat(w - 2);
         if x > 0 {
@@ -208,7 +235,7 @@ impl Modal {
             i += 1;
         }
 
-        ffi::put(x + 2, y + h - 2, "↑↓ move  Enter choose  Esc close", theme::DIM, bg, theme::PLAIN, inner);
+        ffi::put(x + 2, y + h - 2, if self.pick == Pick::Swarm { "↑↓ move  Enter open its transcript  Esc close" } else { "↑↓ move  Enter choose  Esc close" }, theme::DIM, bg, theme::PLAIN, inner);
         Some(cursor)
     }
 }
@@ -221,7 +248,7 @@ fn line(item: &Item, on: bool, x: usize, y: usize, w: usize) {
     let mut room = w - 6;
     let detail = ffi::text_width(&item.detail);
     if detail > 0 && detail + 20 < room {
-        ffi::put(x + w - 1 - detail, y, &item.detail, theme::DIM, bg, theme::PLAIN, detail);
+        ffi::put(x + w - 1 - detail, y, &item.detail, item.tone, bg, theme::PLAIN, detail);
         room -= detail + 2;
     }
     let color = if on || item.here { theme::GOLD } else { theme::TEXT };

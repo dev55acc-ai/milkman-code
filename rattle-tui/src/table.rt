@@ -1,0 +1,229 @@
+//! Markdown tables with drawn borders. Columns are as wide as their widest cell, and the
+//! widest ones give way, wrapping their text, when the table doesn't fit.
+
+use crate::ffi;
+use crate::markdown;
+use crate::markdown::State;
+use crate::rows::{lit, Row};
+use crate::theme;
+
+#[derive(Clone, Copy, PartialEq)]
+enum Side {
+    Left,
+    Middle,
+    Right,
+}
+
+const NARROWEST: usize = 3;
+const LIVE_LINES: usize = 300; // a longer table is drawn once the reply is whole
+
+fn line_end(text: &str, from: usize) -> usize {
+    text[from..].find('\n').map_or(text.len(), |n| from + n)
+}
+
+/// Byte ranges of a line's cells, without the bars and the spaces around them.
+fn cells(text: &str, from: usize, to: usize) -> Vec<(usize, usize)> {
+    let t = text.as_bytes();
+    let mut out = Vec::new();
+    let mut a = from;
+    while a < to && t[a] == b' ' {
+        a += 1;
+    }
+    if a < to && t[a] == b'|' {
+        a += 1;
+    }
+    let mut i = a;
+    let mut escaped = false;
+    while i < to {
+        if t[i] == b'|' && !escaped {
+            out.push(trim(t, a, i));
+            a = i + 1;
+        }
+        escaped = t[i] == b'\\' && !escaped;
+        i += 1;
+    }
+    let last = trim(t, a, to);
+    if last.0 < last.1 {
+        out.push(last); // no bar at the end of the line
+    }
+    out
+}
+
+fn trim(t: &[u8], from: usize, to: usize) -> (usize, usize) {
+    let mut a = from;
+    let mut b = to;
+    while a < b && t[a] == b' ' {
+        a += 1;
+    }
+    while b > a && t[b - 1] == b' ' {
+        b -= 1;
+    }
+    (a, b)
+}
+
+/// The alignments, if this is the line of dashes under a header.
+fn dashes(text: &str, from: usize, to: usize) -> Option<Vec<Side>> {
+    let mut out = Vec::new();
+    for (a, b) in cells(text, from, to) {
+        let cell = &text[a..b];
+        let bar = cell.trim_matches(':');
+        if bar.is_empty() || !bar.bytes().all(|c| c == b'-') {
+            return None;
+        }
+        out.push(match (cell.starts_with(':'), cell.ends_with(':')) {
+            (true, true) => Side::Middle,
+            (false, true) => Side::Right,
+            _ => Side::Left,
+        });
+    }
+    if out.is_empty() { None } else { Some(out) }
+}
+
+/// Where the table that starts at from ends, if there is one. While its second line is
+/// still arriving, a line that starts with a bar counts as a header.
+pub fn find(text: &str, from: usize, done: bool) -> Option<usize> {
+    let end = line_end(text, from);
+    if end == text.len() {
+        return None;
+    }
+    let next = end + 1;
+    let next_end = line_end(text, next);
+    if next_end == text.len() && !done && text[next..].bytes().all(|b| b == b'|' || b == b':' || b == b'-' || b == b' ') {
+        return if text[from..end].trim_start().starts_with('|') { Some(text.len()) } else { None };
+    }
+    let sides = dashes(text, next, next_end)?;
+    if sides.len() != cells(text, from, end).len() {
+        return None;
+    }
+    let mut stop = next_end;
+    let mut lines = 0;
+    while stop < text.len() && (done || lines < LIVE_LINES) {
+        let to = line_end(text, stop + 1);
+        if !text[stop + 1..to].contains('|') {
+            return Some(stop + 1);
+        }
+        stop = to;
+        lines += 1;
+    }
+    Some(if stop < text.len() { stop + 1 } else { stop })
+}
+
+/// Draw the table in text[from..stop]. Every row starts at from, so that more text lays
+/// all of it out again. Returns false when the columns can't fit.
+pub fn layout(text: &str, from: usize, stop: usize, width: usize, rows: &mut Vec<Row>) -> bool {
+    let end = line_end(text, from);
+    let head = cells(text, from, end);
+    let n = head.len();
+    if n == 0 || n * (NARROWEST + 3) + 1 > width {
+        return false;
+    }
+    let mut sides = vec![Side::Left; n];
+    let mut grid = vec![head];
+    let mut i = end + 1;
+    let mut second = true;
+    while i < stop {
+        let to = line_end(text, i);
+        if second {
+            if let Some(s) = dashes(text, i, to) {
+                for (k, side) in s.iter().enumerate() {
+                    if k < n {
+                        sides[k] = *side;
+                    }
+                }
+            }
+            second = false;
+        } else {
+            let mut line = cells(text, i, to);
+            line.truncate(n);
+            while line.len() < n {
+                line.push((to, to));
+            }
+            grid.push(line);
+        }
+        i = to + 1;
+    }
+
+    let room = width - n * 3 - 1;
+    let mut wide = vec![NARROWEST; n];
+    for line in grid.iter() {
+        for (k, (a, b)) in line.iter().enumerate() {
+            let w = markdown::cell(text, *a, *b, 1 << 20).iter().map(|r| r.width(text)).max().unwrap_or(0);
+            let w = if w > room { room } else { w };
+            if w > wide[k] {
+                wide[k] = w;
+            }
+        }
+    }
+    while wide.iter().sum::<usize>() > room {
+        let mut most = 0;
+        for k in 1..n {
+            if wide[k] > wide[most] {
+                most = k;
+            }
+        }
+        wide[most] -= 1;
+    }
+
+    let mut lines: Vec<Vec<Vec<Row>>> = Vec::new();
+    let mut tall = false;
+    for line in grid.iter() {
+        let laid: Vec<Vec<Row>> = line.iter().enumerate().map(|(k, (a, b))| markdown::cell(text, *a, *b, wide[k])).collect();
+        tall = tall || laid.iter().any(|c| c.len() > 1);
+        lines.push(laid);
+    }
+
+    let mut st = State::new();
+    st.table = true;
+    let rule = |a: &str, b: &str, c: &str| {
+        let mut s = String::from(a);
+        for (k, w) in wide.iter().enumerate() {
+            if k > 0 {
+                s.push_str(b);
+            }
+            s.push_str(&"─".repeat(*w + 2));
+        }
+        s.push_str(c);
+        let mut row = Row::new(from, st, theme::BG);
+        row.spans.push(lit(&s, theme::FRAME, theme::PLAIN));
+        row
+    };
+    rows.push(rule("┌", "┬", "┐"));
+    let last = lines.len() - 1;
+    for (at, line) in lines.iter().enumerate() {
+        let height = line.iter().map(|c| c.len()).max().unwrap_or(1);
+        for y in 0..height {
+            let mut row = Row::new(from, st, theme::BG);
+            let mut gap = String::from("│ ");
+            for (k, cell) in line.iter().enumerate() {
+                let used = cell.get(y).map_or(0, |r| r.width(text));
+                let spare = if wide[k] > used { wide[k] - used } else { 0 };
+                let before = match sides[k] {
+                    Side::Left => 0,
+                    Side::Middle => spare / 2,
+                    Side::Right => spare,
+                };
+                gap.push_str(&" ".repeat(before));
+                row.spans.push(lit(&gap, theme::FRAME, theme::PLAIN));
+                if let Some(r) = cell.get(y) {
+                    for s in r.spans.iter() {
+                        let mut s = s.clone();
+                        if at == 0 {
+                            s.fg = theme::GOLD;
+                            s.attrs |= theme::BOLD;
+                        }
+                        row.spans.push(s);
+                    }
+                }
+                gap = format!("{} │ ", " ".repeat(spare - before));
+            }
+            row.spans.push(lit(&gap[..gap.len() - 1], theme::FRAME, theme::PLAIN));
+            rows.push(row);
+        }
+        // Lines between the rows tell them apart once some take several.
+        if at == 0 && last > 0 || tall && at < last {
+            rows.push(rule("├", "┼", "┤"));
+        }
+    }
+    rows.push(rule("└", "┴", "┘"));
+    true
+}

@@ -4,7 +4,10 @@
 use crate::ask::{Ask, Choice, Field, Form, Type, When};
 use crate::ffi;
 use crate::ffi::Json;
+use crate::mention::Mention;
 use crate::modal::Item;
+use crate::subagent::{Agent, Status};
+use crate::theme;
 use crate::tools::Card;
 use crate::viewport::{Entry, Kind, State};
 
@@ -18,6 +21,10 @@ pub enum Call {
     Models(String),
     SetModel { name: String, before: String },
     Sessions,
+    Agents(String),
+    SetAgent { name: String, before: String },
+    Providers,
+    SaveKey(String),
     Answer(Ask),
     FormAnswer(String),
     FormCancel,
@@ -27,6 +34,7 @@ pub enum Call {
     History(i64),
     Active(i64),
     Children(i64),
+    Below(i64), // subagents of a subagent
     Asks(i64),
     Forms(i64),
 }
@@ -34,13 +42,17 @@ pub enum Call {
 pub enum Update {
     Connected,
     ModelsChanged,
-    ChildCreated { id: String, parent: String },
+    AgentsChanged,
+    ProvidersChanged,
+    ChildCreated(Agent),
+    Renamed(String),
+    AgentChanged(String),
     Started,
     Succeeded,
     Failed(String),
     Interrupted,
     Retry(String),
-    Step { model: String },
+    Step { model: String, agent: String },
     Text { key: String, delta: String },
     TextEnd { key: String, text: String },
     Thinking { key: String, delta: String },
@@ -66,13 +78,23 @@ pub fn decode(frame: &[u8]) -> Incoming {
     let update = match kind.as_str() {
         "server.connected" => Update::Connected,
         "model.updated" => Update::ModelsChanged,
-        "session.created" => Update::ChildCreated { id: j.text("data.sessionID"), parent: j.text("data.parentID") },
+        "agent.updated" => Update::AgentsChanged,
+        "integration.updated" => Update::ProvidersChanged,
+        "session.created" => Update::ChildCreated(Agent {
+            id: j.text("data.sessionID"),
+            parent: j.text("data.parentID"),
+            name: j.text("data.agent"),
+            title: j.text("data.title"),
+            status: Status::Running, // it is created to start at once
+        }),
+        "session.renamed" => Update::Renamed(j.text("data.title")),
+        "session.agent.selected" => Update::AgentChanged(j.text("data.agent")),
         "session.execution.started" => Update::Started,
         "session.execution.succeeded" => Update::Succeeded,
         "session.execution.failed" => Update::Failed(j.text("data.error.message")),
         "session.execution.interrupted" => Update::Interrupted,
         "session.retry.scheduled" => Update::Retry(j.text("data.error.message")),
-        "session.step.started" => Update::Step { model: model_of(&j, "data.model") },
+        "session.step.started" => Update::Step { model: model_of(&j, "data.model"), agent: j.text("data.agent") },
         "session.text.delta" => Update::Text { key: part(&j, "text"), delta: j.text("data.delta") },
         "session.text.ended" => Update::TextEnd { key: part(&j, "text"), text: j.text("data.text") },
         "session.reasoning.delta" => Update::Thinking { key: part(&j, "think"), delta: j.text("data.delta") },
@@ -377,6 +399,7 @@ pub fn model_items(j: &Json, current: &str) -> Vec<Item> {
             about: value.clone(),
             value,
             detail,
+            tone: theme::DIM,
         });
         i += 1;
     }
@@ -405,10 +428,67 @@ pub fn session_items(j: &Json, current: &str, now: i64) -> Vec<Item> {
             about: id.clone(),
             value: id,
             detail: ago(now - number(j, &format!("{}.time.updated", at), 1)),
+            tone: theme::DIM,
         });
         i += 1;
     }
     out
+}
+
+/// The agents that a prompt can go to. The first one is the default.
+pub fn agent_items(j: &Json, current: &str) -> Vec<Item> {
+    let mut out: Vec<Item> = Vec::new();
+    for i in 0..j.count("data") {
+        let at = format!("data.{}", i);
+        if j.text(&format!("{}.mode", at)) == "subagent" || flag(j, &format!("{}.hidden", at)) {
+            continue;
+        }
+        let value = j.text(&format!("{}.id", at));
+        let name = j.text(&format!("{}.name", at));
+        let model = model_of(j, &format!("{}.model", at));
+        out.push(Item {
+            here: value == current || current.is_empty() && out.is_empty(),
+            name: if name.is_empty() { value.clone() } else { name },
+            about: j.text(&format!("{}.description", at)).replace('\n', " "),
+            value,
+            detail: model,
+            tone: theme::DIM,
+        });
+    }
+    out
+}
+
+const FIRST: [&str; 6] = ["milkman", "openrouter", "opencode", "anthropic", "openai", "google"];
+
+/// Providers that take an API key, the likely ones first.
+pub fn provider_items(j: &Json) -> Vec<Item> {
+    let mut out: Vec<(usize, Item)> = Vec::new();
+    for i in 0..j.count("data") {
+        let at = format!("data.{}", i);
+        let takes = (0..j.count(&format!("{}.methods", at))).any(|k| j.text(&format!("{}.methods.{}.type", at, k)) == "key");
+        if !takes {
+            continue;
+        }
+        let value = j.text(&format!("{}.id", at));
+        let connected = j.count(&format!("{}.connections", at)) > 0;
+        let rank = FIRST.iter().position(|f| *f == value).unwrap_or(FIRST.len());
+        out.push((rank, Item {
+            here: false,
+            name: j.text(&format!("{}.name", at)),
+            about: value.clone(),
+            value,
+            detail: if connected { String::from("● connected") } else { String::new() },
+            tone: theme::GREEN,
+        }));
+    }
+    out.sort_by_key(|p| p.0);
+    out.into_iter().map(|p| p.1).collect()
+}
+
+/// The balance in an account reply, in dollars.
+pub fn balance(body: &[u8]) -> Option<String> {
+    let micros = Json::parse(body).num("credit_balance_usd", 1_000_000)?;
+    Some(if micros < 0 { format!("-{}", dollars(-micros)) } else { dollars(micros) })
 }
 
 fn ago(ms: i64) -> String {
@@ -443,19 +523,31 @@ pub fn active(j: &Json, session: &str) -> bool {
     !j.raw(&format!("data.{}", session)).is_empty()
 }
 
-/// Child sessions that are still running.
-pub fn running(j: &Json) -> Vec<String> {
+/// Child sessions, oldest first.
+pub fn agents(j: &Json) -> Vec<Agent> {
     let mut out = Vec::new();
     let mut i = 0;
     while i < j.count("data") {
         let at = format!("data.{}", i);
         let busy = number(j, &format!("{}.time.busy", at), 1);
-        if busy > 0 && busy >= number(j, &format!("{}.time.idle", at), 1) {
-            out.push(j.text(&format!("{}.id", at)));
-        }
+        let failed = j.text(&format!("{}.outcome", at)) == "failed";
+        out.push((number(j, &format!("{}.time.created", at), 1), Agent {
+            id: j.text(&format!("{}.id", at)),
+            parent: j.text(&format!("{}.parentID", at)),
+            name: j.text(&format!("{}.agent", at)),
+            title: j.text(&format!("{}.title", at)),
+            status: if busy > 0 && busy >= number(j, &format!("{}.time.idle", at), 1) {
+                Status::Running
+            } else if failed {
+                Status::Failed
+            } else {
+                Status::Idle
+            },
+        }));
         i += 1;
     }
-    out
+    out.sort_by_key(|a| a.0);
+    out.into_iter().map(|a| a.1).collect()
 }
 
 /// One page of messages, which come newest first, as transcript entries in the
@@ -616,33 +708,59 @@ pub fn events() -> i32 {
     ffi::sse_open("/api/event")
 }
 
-/// A new session, on the model that is in use now if there is one.
-pub fn create_session(model: &str) -> i32 {
-    let body = match model.find('/') {
-        Some(i) => model_body(&model[..i], &model[i + 1..]),
-        None => String::from("{}"),
-    };
-    ffi::http("POST", "/api/session", &body)
+/// A new session, on the model and agent that are in use now if there are any.
+pub fn create_session(model: &str, agent: &str) -> i32 {
+    let mut fields = Vec::new();
+    if let Some(i) = model.find('/') {
+        fields.push(model_field(&model[..i], &model[i + 1..]));
+    }
+    if !agent.is_empty() {
+        fields.push(format!("\"agent\":{}", quote(agent)));
+    }
+    ffi::http("POST", "/api/session", &format!("{{{}}}", fields.join(",")))
+}
+
+/// Percent-encode all but the plain characters of a path.
+pub fn escape(path: &str) -> String {
+    let mut out = String::new();
+    for b in path.bytes() {
+        if b.is_ascii_alphanumeric() || b == b'/' || b == b'-' || b == b'_' || b == b'.' {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{:02X}", b));
+        }
+    }
+    out
+}
+
+pub fn agent_list() -> i32 {
+    ffi::http("GET", "/api/agent", "")
+}
+
+/// The prompt itself has no field for the agent. The session does.
+pub fn set_agent(session: &str, agent: &str) -> i32 {
+    ffi::http("POST", &format!("/api/session/{}/agent", session), &format!("{{\"agent\":{}}}", quote(agent)))
+}
+
+pub fn providers() -> i32 {
+    ffi::http("GET", "/api/integration", "")
+}
+
+pub fn save_key(provider: &str, key: &str) -> i32 {
+    ffi::http("POST", &format!("/api/integration/{}/connect/key", escape(provider)), &format!("{{\"key\":{}}}", quote(key)))
 }
 
 /// Sessions in this folder, newest first, without those of subagents.
 pub fn sessions(folder: &str) -> i32 {
     let mut path = String::from("/api/session?limit=200&parentID=null");
     if !folder.is_empty() {
-        path.push_str("&directory=");
-        for b in folder.bytes() {
-            if b.is_ascii_alphanumeric() || b == b'/' || b == b'-' || b == b'_' || b == b'.' {
-                path.push(b as char);
-            } else {
-                path.push_str(&format!("%{:02X}", b));
-            }
-        }
+        path.push_str(&format!("&directory={}", escape(folder)));
     }
     ffi::http("GET", &path, "")
 }
 
 pub fn children(session: &str) -> i32 {
-    ffi::http("GET", &format!("/api/session?parentID={}", session), "")
+    ffi::http("GET", &format!("/api/session?limit=200&parentID={}", session), "")
 }
 
 pub fn session(session: &str) -> i32 {
@@ -689,8 +807,20 @@ pub fn default_model() -> i32 {
     ffi::http("GET", "/api/model/default", "")
 }
 
-pub fn prompt(session: &str, text: &str) -> i32 {
-    ffi::http("POST", &format!("/api/session/{}/prompt", session), &format!("{{\"text\":{}}}", quote(text)))
+pub fn prompt(session: &str, text: &str, files: &[Mention]) -> i32 {
+    let mut body = format!("{{\"text\":{}", quote(text));
+    if !files.is_empty() {
+        let list: Vec<String> = files
+            .iter()
+            .map(|f| {
+                let place = format!("{{\"start\":{},\"end\":{},\"text\":{}}}", f.start, f.end, quote(&format!("@{}", f.path)));
+                format!("{{\"uri\":{},\"name\":{},\"mention\":{}}}", quote(&f.uri), quote(&f.path), place)
+            })
+            .collect();
+        body.push_str(&format!(",\"files\":[{}]", list.join(",")));
+    }
+    body.push('}');
+    ffi::http("POST", &format!("/api/session/{}/prompt", session), &body)
 }
 
 pub fn interrupt(session: &str) -> i32 {
@@ -699,11 +829,11 @@ pub fn interrupt(session: &str) -> i32 {
 
 /// Model ids may contain slashes. The provider is the part before the first one.
 pub fn set_model(session: &str, provider: &str, id: &str) -> i32 {
-    ffi::http("POST", &format!("/api/session/{}/model", session), &model_body(provider, id))
+    ffi::http("POST", &format!("/api/session/{}/model", session), &format!("{{{}}}", model_field(provider, id)))
 }
 
-fn model_body(provider: &str, id: &str) -> String {
-    format!("{{\"model\":{{\"id\":{},\"providerID\":{}}}}}", quote(id), quote(provider))
+fn model_field(provider: &str, id: &str) -> String {
+    format!("\"model\":{{\"id\":{},\"providerID\":{}}}", quote(id), quote(provider))
 }
 
 pub fn answer(session: &str, request: &str, decision: &str) -> i32 {

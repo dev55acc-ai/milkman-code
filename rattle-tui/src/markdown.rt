@@ -5,7 +5,10 @@
 //! the line is whole, a mark with no partner is shown as it was written.
 
 use crate::ffi;
+use crate::highlight;
+use crate::highlight::{Lang, Sides, Token};
 use crate::rows::{lit, Row, Span};
+use crate::table;
 use crate::theme;
 
 #[derive(Clone, Copy)]
@@ -14,7 +17,10 @@ pub struct State {
     fence: usize, // length of the open code fence, or 0
     tilde: bool,  // it is made of ~ rather than backticks
     diff: bool,   // its language is diff
-    tint: u8,     // in a diff: 1 added, 2 removed, 3 hunk
+    lang: Lang,   // the language of the code in the fence
+    line: usize,  // where the source line of a row of code starts
+    lex: Sides,   // what was open in the code at that point
+    pub table: bool, // part of a table, which is always laid out whole
     head: u8,
     quote: bool,
     hang: usize, // indent of continued rows
@@ -31,7 +37,10 @@ impl State {
             fence: 0,
             tilde: false,
             diff: false,
-            tint: 0,
+            lang: Lang::None,
+            line: 0,
+            lex: Sides { new: 0, old: 0 },
+            table: false,
             head: 0,
             quote: false,
             hang: 0,
@@ -47,6 +56,8 @@ impl State {
         st.fence = self.fence;
         st.tilde = self.tilde;
         st.diff = self.diff;
+        st.lang = self.lang;
+        st.lex = self.lex;
         st
     }
 
@@ -79,12 +90,30 @@ impl State {
 /// done says that no more text will come.
 pub fn layout(text: &str, done: bool, width: usize, rows: &mut Vec<Row>) {
     let (mut i, mut st) = match rows.pop() {
+        Some(r) if r.st.table => {
+            while rows.last().map_or(false, |p| p.st.table && p.at == r.at) {
+                rows.pop();
+            }
+            (r.at, State::new())
+        }
         Some(r) => (r.at, r.st),
         None => (0, State::new()),
     };
     loop {
         let end = text[i..].find('\n').map_or(text.len(), |n| i + n);
         let whole = done || end < text.len();
+        if st.start && st.fence == 0 && text[i..end].contains('|') {
+            if let Some(stop) = table::find(text, i, done) {
+                if table::layout(text, i, stop, width, rows) {
+                    if stop == text.len() {
+                        break;
+                    }
+                    i = stop;
+                    st = State::new();
+                    continue;
+                }
+            }
+        }
         if st.fence > 0 {
             code_line(text, i, end, width, &mut st, rows);
         } else {
@@ -120,24 +149,44 @@ fn code_line(text: &str, from: usize, end: usize, width: usize, st: &mut State, 
             rows.push(row);
             st.fence = 0;
             st.diff = false;
+            st.lang = Lang::None;
             return;
         }
-        st.tint = 0;
-        if st.diff {
-            st.tint = match line.as_bytes().first() {
-                Some(b'+') => 1,
-                Some(b'-') => 2,
-                Some(b'@') => 3,
-                _ => 0,
-            };
+        st.line = from;
+        if st.diff && (line.starts_with("+++ ") || line.starts_with("--- ")) {
+            let named = highlight::lang_of(line);
+            if named != Lang::None {
+                st.lang = named;
+            }
+        }
+        if line.starts_with("@@") {
+            st.lex = if st.diff { Sides { new: 0, old: 0 } } else { st.lex };
         }
     }
-    let (fg, fill) = match st.tint {
-        1 => (theme::GREEN, theme::ADD_BG),
-        2 => (theme::RED, theme::DEL_BG),
-        3 => (theme::VIOLET, theme::CODE_BG),
-        _ => (theme::CODE, theme::CODE_BG),
-    };
+    // A long line resumes in its middle, but its colors depend on all of it.
+    let all = &text[st.line..end];
+    let mut colors = Vec::new();
+    let mut lex = st.lex;
+    let mut fill = theme::CODE_BG;
+    if st.diff {
+        let sign = all.as_bytes().first().copied().unwrap_or(b' ');
+        let fg = match sign {
+            b'+' => theme::GREEN,
+            b'-' => theme::RED,
+            b'@' => theme::VIOLET,
+            _ => theme::CODE,
+        };
+        if sign == b'+' || sign == b'-' {
+            fill = if sign == b'+' { theme::ADD_BG } else { theme::DEL_BG };
+        }
+        let header = all.starts_with("+++ ") || all.starts_with("--- ");
+        highlight::diff_line(all, sign, fg, if header { Lang::None } else { st.lang }, &mut lex, &mut colors);
+    } else if st.lang == Lang::None {
+        colors.push(Token { to: all.len(), fg: theme::CODE });
+    } else {
+        lex.new = highlight::line(all, 0, st.lang, lex.new, &mut colors);
+    }
+    let mut next = 0; // the first color that isn't used up
     let framed = width >= 8;
     let room = if framed { width - 2 } else { width };
     let mut row = Row::new(from, *st, fill);
@@ -148,7 +197,7 @@ fn code_line(text: &str, from: usize, end: usize, width: usize, st: &mut State, 
         let i = from + k;
         let cw = ffi::width(c);
         if w + cw > room && w > 0 {
-            code_row(&mut row, framed, s, i, fg);
+            code_row(&mut row, framed, s, i, st.line, &colors, &mut next);
             rows.push(row);
             row = Row::new(i, *st, fill);
             s = i;
@@ -156,17 +205,38 @@ fn code_line(text: &str, from: usize, end: usize, width: usize, st: &mut State, 
         }
         w += cw;
     }
-    code_row(&mut row, framed, s, end, fg);
+    code_row(&mut row, framed, s, end, st.line, &colors, &mut next);
     rows.push(row);
+    st.lex = lex;
 }
 
-fn code_row(row: &mut Row, framed: bool, from: usize, to: usize, fg: u32) {
+/// One row of code. The colors count bytes from base.
+fn code_row(row: &mut Row, framed: bool, from: usize, to: usize, base: usize, colors: &[Token], next: &mut usize) {
     if framed {
         row.spans.push(lit("│ ", theme::RULE, theme::PLAIN));
     }
-    if from < to {
-        row.spans.push(Span { from, to, lit: String::new(), fg, bg: theme::BG, attrs: theme::PLAIN });
+    let mut at = from;
+    while at < to && *next < colors.len() {
+        let c = &colors[*next];
+        let stop = if base + c.to < to { base + c.to } else { to };
+        if stop > at {
+            row.spans.push(Span { from: at, to: stop, lit: String::new(), fg: c.fg, bg: theme::BG, attrs: theme::PLAIN });
+            at = stop;
+        }
+        if base + c.to <= to {
+            *next += 1;
+        }
     }
+}
+
+/// The text of a table cell, wrapped.
+pub fn cell(text: &str, from: usize, to: usize, width: usize) -> Vec<Row> {
+    let mut st = State::new();
+    st.start = false;
+    st.table = true;
+    let mut rows = Vec::new();
+    inline(text, from, to, true, width, &mut st, Row::new(from, State::new(), theme::BG), &mut rows);
+    rows
 }
 
 fn prose_line(text: &str, from: usize, end: usize, whole: bool, width: usize, st: &mut State, rows: &mut Vec<Row>) {
@@ -199,6 +269,8 @@ fn prose_line(text: &str, from: usize, end: usize, whole: bool, width: usize, st
                 st.fence = n;
                 st.tilde = first == b'~';
                 st.diff = lang == "diff" || lang == "patch";
+                st.lang = highlight::lang(lang);
+                st.lex = Sides { new: 0, old: 0 };
                 return;
             }
         }
@@ -357,7 +429,9 @@ fn mark(text: &str, i: usize, open: usize, end: usize, whole: bool, st: &State) 
         return if !whole || closes(text, i + n, end, n) { Some((n, next)) } else { None };
     }
     if st.code > 0 {
-        return None;
+        // Only in a table is a bar escaped inside code too.
+        next.escaped = true;
+        return if st.table && c == b'\\' && i + 1 < end && t[i + 1] == b'|' { Some((1, next)) } else { None };
     }
     if c == b'\\' {
         next.escaped = true;

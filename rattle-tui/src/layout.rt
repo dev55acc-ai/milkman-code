@@ -66,6 +66,7 @@ pub fn draw(app: &mut App, now: i64) {
         app.view.draw(r.body, now);
     }
     menu(app, &r);
+    app.mentions.draw(cols, r.body + r.body_h, r.body_h);
     let mut cursor = composer(app, &r, &lines);
     if r.card_h > 0 {
         let dropped = if focus + 2 >= r.card_h && card.len() > r.card_h && r.card_h > 2 { focus + 3 - r.card_h } else { 0 };
@@ -80,10 +81,13 @@ pub fn draw(app: &mut App, now: i64) {
             cursor = None;
         }
     }
+    // A small window gives a box all but the header and the status.
+    let (y, room) = if r.body_h + r.card_h >= 8 { (r.body, r.body_h + r.card_h) } else { (1, if app.rows > 2 { app.rows - 2 } else { 0 }) };
     if let Some(m) = &mut app.modal {
-        // A small window gives the picker all but the header and the status.
-        let (y, room) = if r.body_h + r.card_h >= 8 { (r.body, r.body_h + r.card_h) } else { (1, if app.rows > 2 { app.rows - 2 } else { 0 }) };
         cursor = m.draw(cols, y, room);
+    }
+    if let Some(k) = &app.keybox {
+        cursor = k.draw(cols, y, room);
     }
     status(app, now);
     ffi::present(cursor);
@@ -126,6 +130,17 @@ fn header(app: &App, now: i64) {
     x += ffi::put(x, 0, label, color, theme::BG, theme::BOLD, cols) + 2;
     if !app.model.is_empty() {
         x += ffi::put(x, 0, &app.model, theme::VIOLET, theme::BG, theme::PLAIN, cols) + 2;
+    }
+    if !app.agent.is_empty() || app.in_subagent() {
+        let name = if app.agent.is_empty() { "subagent" } else { app.agent.as_str() };
+        let shown = if app.in_subagent() { format!("↳ {}", name) } else { name.to_string() };
+        x += ffi::put(x, 0, &shown, if app.in_subagent() { theme::GOLD } else { theme::DIM }, theme::BG, theme::PLAIN, cols) + 2;
+    }
+    let working = app.swarm.running();
+    if working > 0 {
+        x += ffi::put(x, 0, "◆ ", theme::VIOLET, theme::BG, theme::BOLD, cols);
+        let text = if working == 1 { String::from("1 agent") } else { format!("{} agents", working) };
+        x += ffi::put(x, 0, &text, theme::GOLD, theme::BG, theme::BOLD, cols) + 2;
     }
     if !app.session.is_empty() {
         right(0, x, cols, &app.session, theme::DIM);
@@ -218,7 +233,11 @@ fn status(app: &App, now: i64) {
     match app.view.below() {
         Some(n) => right(y, x, cols, &format!("↓ {} more lines  PgDn", n), theme::GOLD),
         None => {
-            let keys = if app.busy {
+            let keys = if app.in_subagent() {
+                "Esc back to the main session  Ctrl-G swarm"
+            } else if app.busy && app.swarm.running() > 0 {
+                "Ctrl-G swarm  PgUp scroll  Ctrl-C stop"
+            } else if app.busy {
                 "PgUp scroll  Ctrl-C stop"
             } else {
                 "Enter send  Alt-Enter new line  PgUp scroll  Ctrl-C quit"

@@ -32,6 +32,7 @@ enum {
     EV_SERVER_READY = 6, /* payload: base URL */
     EV_SERVER_EXIT = 7,  /* payload: why */
     EV_INPUT_EOF = 8,
+    EV_ACCOUNT = 9,      /* status: HTTP code or 0, payload: body */
 };
 
 typedef struct {
@@ -122,5 +123,17 @@ void server_ready(int fd);
 void server_check(int64_t now);
 int64_t server_next_deadline(void);
 void server_kill_from_signal(void);
+
+/* ---- files for @ mentions (rt_files.c) ---- */
+size_t files_scan(const char *root);
+size_t rt_files_scan(void);                            /* FFI */
+size_t rt_files_take(uint8_t *out, size_t cap);        /* FFI */
+
+/* ---- account balance (rt_fetch.c) ---- */
+int32_t rt_account_fetch(void);                        /* FFI */
+int fetch_pollfd(struct pollfd *fd);
+void fetch_ready(void);
+void fetch_reap(void);
+void fetch_stop(void);
 
 #endif

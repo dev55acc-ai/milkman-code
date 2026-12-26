@@ -37,6 +37,10 @@ impl Row {
         Row { at: 0, st: State::new(), spans, fill }
     }
 
+    pub fn width(&self, text: &str) -> usize {
+        self.spans.iter().map(|s| ffi::text_width(if s.lit.is_empty() { &text[s.from..s.to] } else { s.lit.as_str() })).sum()
+    }
+
     pub fn draw(&self, text: &str, x: usize, y: usize, width: usize) {
         if self.fill != theme::BG {
             ffi::put(x, y, &" ".repeat(width), theme::TEXT, self.fill, theme::PLAIN, width);

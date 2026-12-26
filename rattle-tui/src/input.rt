@@ -8,13 +8,15 @@ pub struct Command {
     pub about: &'static str,
 }
 
-pub const COMMANDS: [Command; 12] = [
+pub const COMMANDS: [Command; 14] = [
     Command { name: "/models", about: "choose a model, or switch to one by id" },
     Command { name: "/sessions", about: "open an earlier session from this folder" },
+    Command { name: "/agent", about: "choose an agent, such as build or plan" },
+    Command { name: "/swarm", about: "the subagents at work, and their transcripts" },
     Command { name: "/new", about: "start a fresh session" },
     Command { name: "/diff", about: "what the last turn changed" },
-    Command { name: "/credits", about: "what this session has used" },
-    Command { name: "/connect", about: "reconnect, or see how to add a key" },
+    Command { name: "/credits", about: "what this session has used, and your balance" },
+    Command { name: "/connect", about: "save a provider key, or reconnect" },
     Command { name: "/clear", about: "clear the screen" },
     Command { name: "/help", about: "keys and commands" },
     Command { name: "/quit", about: "leave" },
@@ -59,6 +61,18 @@ impl Composer {
         self.text = s.to_string();
         self.cursor = self.text.len();
         self.edited();
+    }
+
+    /// Put s in place of the text between from and the cursor.
+    pub fn replace(&mut self, from: usize, s: &str) {
+        self.text.replace_range(from..self.cursor, s);
+        self.cursor = from + s.len();
+        self.edited();
+    }
+
+    /// Drop the last text that was taken, because it held a secret.
+    pub fn forget(&mut self) {
+        self.history.pop();
     }
 
     /// Take the text for sending and remember it.
@@ -324,7 +338,7 @@ pub fn find(stem: &str, asking: bool) -> Vec<usize> {
     let mut out = Vec::new();
     let mut i = 0;
     while i < COMMANDS.len() {
-        if COMMANDS[i].name.starts_with(stem) && (asking || i < 9) {
+        if COMMANDS[i].name.starts_with(stem) && (asking || i < 11) {
             out.push(i);
         }
         i += 1;

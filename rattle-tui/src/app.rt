@@ -9,10 +9,14 @@ use crate::input;
 use crate::input::Composer;
 use crate::keys::{Decoder, Key};
 use crate::layout;
+use crate::mention::Mentions;
 use crate::modal;
 use crate::modal::{Modal, Pick};
 use crate::protocol;
 use crate::protocol::{Call, Update};
+use crate::secret;
+use crate::secret::KeyBox;
+use crate::subagent::{Status, Swarm};
 use crate::viewport::{Entry, Kind, Viewport};
 
 const FRAME_MS: i64 = 33;
@@ -50,6 +54,11 @@ pub struct App {
     pub asks: Vec<Ask>,
     pub forms: Vec<Form>,
     pub modal: Option<Modal>,
+    pub keybox: Option<KeyBox>,
+    pub mentions: Mentions,
+    pub agent: String, // empty until the server names it
+    pub swarm: Swarm,
+    main_uses: (String, String), // model and agent of the main session while a subagent's shows
     armed_at: i64,   // when the keys of the current question start to work
     next_ask: bool, // it followed another one
     folder: String,
@@ -61,7 +70,6 @@ pub struct App {
     keys: Decoder,
     calls: Vec<(i32, Call)>,
     waiting: Vec<String>, // prompts typed before the session existed
-    children: Vec<String>,
     stream: i32,
     retry_at: i64, // 0: no reconnect planned
     retries: i64,
@@ -90,6 +98,11 @@ pub fn run(options: Options) -> bool {
         asks: Vec::new(),
         forms: Vec::new(),
         modal: None,
+        keybox: None,
+        mentions: Mentions::new(),
+        agent: String::new(),
+        swarm: Swarm::new(""),
+        main_uses: (String::new(), String::new()),
         armed_at: 0,
         next_ask: false,
         folder: String::new(),
@@ -101,7 +114,6 @@ pub fn run(options: Options) -> bool {
         keys: Decoder::new(),
         calls: Vec::new(),
         waiting: Vec::new(),
-        children: Vec::new(),
         stream: 0,
         retry_at: 0,
         retries: 0,
@@ -260,12 +272,46 @@ impl App {
 
     /// Show another session, or an empty screen when id is "" and one is on its way.
     fn switch(&mut self, id: &str) {
+        if self.in_subagent() {
+            (self.model, self.agent) = std::mem::take(&mut self.main_uses);
+        }
+        self.asks.clear();
+        self.forms.clear();
+        self.swarm = Swarm::new(id);
+        self.show(id);
+    }
+
+    /// Whether the transcript on screen is a subagent's.
+    pub fn in_subagent(&self) -> bool {
+        self.session != self.swarm.root
+    }
+
+    /// Show the main session or one of its subagents. Questions stay, since they can come
+    /// from any of them.
+    fn visit(&mut self, id: &str) {
+        if id == self.session {
+            return;
+        }
+        if self.in_subagent() {
+            if id == self.swarm.root {
+                (self.model, self.agent) = std::mem::take(&mut self.main_uses);
+            }
+        } else {
+            self.main_uses = (self.model.clone(), self.agent.clone());
+        }
+        self.show(id);
+        self.sync(false);
+    }
+
+    fn go_back(&mut self) {
+        let root = self.swarm.root.clone();
+        self.visit(&root);
+    }
+
+    fn show(&mut self, id: &str) {
         self.session = id.to_string();
         self.load += 1; // replies about the old session no longer count
         self.view.clear();
-        self.asks.clear();
-        self.forms.clear();
-        self.children.clear();
         self.busy = false;
         self.stopping = false;
         self.cost = 0;
@@ -283,7 +329,7 @@ impl App {
         let session = self.session.clone();
         self.call(protocol::session(&session), Call::Session(self.load));
         self.call(protocol::messages(&session, ""), Call::History(self.load));
-        self.call(protocol::children(&session), Call::Children(self.load));
+        self.call(protocol::children(&self.swarm.root), Call::Children(self.load));
     }
 
     fn on_history(&mut self, j: &Json, load: i64) {
@@ -308,8 +354,7 @@ impl App {
     }
 
     fn add_ask(&mut self, ask: Ask) {
-        let ours = ask.session == self.session || self.children.contains(&ask.session);
-        if !ours || self.asks.iter().any(|a| a.id == ask.id) {
+        if !self.swarm.has(&ask.session) || self.asks.iter().any(|a| a.id == ask.id) {
             return;
         }
         if self.asks.is_empty() {
@@ -321,7 +366,7 @@ impl App {
 
     fn add_form(&mut self, form: Form) {
         // Forms of MCP servers belong to no session.
-        let ours = form.session == self.session || form.session == "global" || self.children.contains(&form.session);
+        let ours = form.session == "global" || self.swarm.has(&form.session);
         if ours && !self.forms.iter().any(|f| f.id == form.id) {
             self.forms.push(form);
         }
@@ -366,6 +411,7 @@ impl App {
                 }
             }
             ffi::EV_INPUT_EOF => self.quit = true,
+            ffi::EV_ACCOUNT => self.on_balance(ev.status, &ev.data),
             _ => {}
         }
     }
@@ -386,15 +432,30 @@ impl App {
 
     fn on_update(&mut self, msg: protocol::Incoming, now: i64) {
         let own = !self.session.is_empty() && msg.session == self.session;
-        // Subagents run in child sessions. Only their permission questions
-        // matter here, since an unanswered one would stall the parent.
+        // Subagents run in child sessions. The tree shows how they fare, and their
+        // questions show here, since an unanswered one would stall the parent.
+        if self.swarm.has(&msg.session) {
+            let status = match &msg.update {
+                Update::Started => Some(Status::Running),
+                Update::Succeeded | Update::Interrupted => Some(Status::Idle),
+                Update::Failed(_) => Some(Status::Failed),
+                _ => None,
+            };
+            if let Some(status) = status {
+                self.swarm.set(&msg.session, status);
+                self.refresh_swarm();
+            }
+            if let Update::Renamed(title) = &msg.update {
+                self.swarm.rename(&msg.session, title);
+                self.refresh_swarm();
+            }
+        }
         match msg.update {
             Update::Connected => {
                 self.conn = Conn::Live;
                 self.retries = 0;
                 if self.session.is_empty() {
-                    let model = self.model.clone();
-                    self.call(protocol::create_session(&model), Call::Create);
+                    self.call(protocol::create_session(&self.model, &self.agent), Call::Create);
                 } else {
                     self.sync(true);
                 }
@@ -409,9 +470,23 @@ impl App {
                 }
                 return;
             }
-            Update::ChildCreated { id, parent } => {
-                if !parent.is_empty() && (parent == self.session || self.children.contains(&parent)) {
-                    self.children.push(id);
+            // The server builds these lists when they are first asked for.
+            Update::AgentsChanged => {
+                if self.modal.as_ref().map_or(false, |m| m.pick == Pick::Agents && m.is_empty()) {
+                    self.call(protocol::agent_list(), Call::Agents(String::new()));
+                }
+                return;
+            }
+            Update::ProvidersChanged => {
+                if self.modal.as_ref().map_or(false, |m| m.pick == Pick::Keys && m.is_empty()) {
+                    self.call(protocol::providers(), Call::Providers);
+                }
+                return;
+            }
+            Update::ChildCreated(agent) => {
+                if self.swarm.has(&agent.parent) {
+                    self.swarm.add(agent);
+                    self.refresh_swarm();
                 }
                 return;
             }
@@ -452,11 +527,15 @@ impl App {
                 self.notice(protocol::STOPPED);
             }
             Update::Retry(why) => self.notice(&format!("{} Trying again.", why)),
-            Update::Step { model } => {
+            Update::Step { model, agent } => {
                 if !model.is_empty() {
                     self.model = model;
                 }
+                if !agent.is_empty() {
+                    self.agent = agent;
+                }
             }
+            Update::AgentChanged(agent) => self.agent = agent,
             Update::Text { key, delta } => self.view.stream(Kind::Reply, &key, &delta),
             Update::TextEnd { key, text } => self.view.replace(Kind::Reply, &key, &text),
             Update::Thinking { key, delta } => self.view.stream(Kind::Thinking, &key, &delta),
@@ -492,6 +571,7 @@ impl App {
                     self.error(&format!("Couldn't start a session: {}.", if ok { "no id in the reply" } else { &why }));
                     return;
                 }
+                self.swarm = Swarm::new(&id);
                 self.session = id;
                 self.folder = j.text("data.location.directory");
                 let model = protocol::model_of(&j, "data.model");
@@ -544,6 +624,47 @@ impl App {
                         self.model = before;
                     }
                     self.error(&format!("Couldn't switch to {}: {}.", name, why));
+                }
+            }
+            Call::Agents(want) => {
+                if ok {
+                    self.show_agents(&Json::parse(body), &want);
+                } else {
+                    self.close_modal(Pick::Agents);
+                    self.error(&format!("Couldn't list agents: {}.", why));
+                }
+            }
+            Call::SetAgent { name, before } => {
+                if ok {
+                    self.notice(&format!("Now working with the {} agent.", name));
+                } else {
+                    if self.agent == name {
+                        self.agent = before;
+                    }
+                    self.error(&format!("Couldn't switch to the {} agent: {}.", name, why));
+                }
+            }
+            Call::Providers => {
+                if !ok {
+                    self.close_modal(Pick::Keys);
+                    self.error(&format!("Couldn't list providers: {}.", why));
+                } else if let Some(m) = &mut self.modal {
+                    if m.pick == Pick::Keys {
+                        m.fill(protocol::provider_items(&Json::parse(body)), "The provider list is still loading. It fills in here.");
+                    }
+                }
+            }
+            Call::SaveKey(provider) => {
+                if ok {
+                    self.notice(&format!("Saved your key for {}. /models lists what it can use.", provider));
+                    if self.model.is_empty() {
+                        self.call(protocol::default_model(), Call::DefaultModel);
+                    }
+                } else if status == 404 || status < 0 {
+                    self.error(&format!("Your key wasn't saved: {}.", why));
+                } else {
+                    // Any other message could quote the request, and so the key.
+                    self.error(&format!("Your key for {} wasn't saved: the server answered HTTP {}.", provider, status));
                 }
             }
             Call::Sessions => {
@@ -618,6 +739,13 @@ impl App {
                     if !model.is_empty() {
                         self.model = model;
                     }
+                    let agent = j.text("data.agent");
+                    if !agent.is_empty() {
+                        self.agent = agent;
+                    }
+                    if !self.in_subagent() {
+                        self.swarm.title = j.text("data.title");
+                    }
                     let used = protocol::usage(&j);
                     self.cost = used.cost;
                     self.tokens_in = used.input;
@@ -636,7 +764,10 @@ impl App {
             }
             Call::Active(load) => {
                 if ok && load == self.load {
-                    if protocol::active(&Json::parse(body), &self.session) {
+                    let j = Json::parse(body);
+                    self.swarm.sync(|id| protocol::active(&j, id));
+                    self.refresh_swarm();
+                    if protocol::active(&j, &self.session) {
                         self.work(ffi::now_ms());
                     } else {
                         self.settle();
@@ -648,14 +779,18 @@ impl App {
                     return;
                 }
                 if ok {
-                    for id in protocol::running(&Json::parse(body)) {
-                        if !self.children.contains(&id) {
-                            self.children.push(id);
-                        }
-                    }
+                    self.add_agents(&Json::parse(body), load);
                 }
                 self.call(protocol::pending_asks(), Call::Asks(load));
                 self.call(protocol::pending_forms(), Call::Forms(load));
+            }
+            Call::Below(load) => {
+                if ok && load == self.load {
+                    self.add_agents(&Json::parse(body), load);
+                    // Their questions were dropped if they came before this.
+                    self.call(protocol::pending_asks(), Call::Asks(load));
+                    self.call(protocol::pending_forms(), Call::Forms(load));
+                }
             }
             Call::Asks(load) => {
                 if ok && load == self.load {
@@ -682,6 +817,62 @@ impl App {
                 self.modal = None;
             }
         }
+    }
+
+    /// Take in subagents from the server, and ask what runs below those at work.
+    fn add_agents(&mut self, j: &Json, load: i64) {
+        let mut asked = 0;
+        for agent in protocol::agents(j) {
+            let below = if agent.status == Status::Running { agent.id.clone() } else { String::new() };
+            if self.swarm.add(agent) && !below.is_empty() && asked < 4 {
+                asked += 1; // only a few connections are open at once
+                self.call(protocol::children(&below), Call::Below(load));
+            }
+        }
+        self.refresh_swarm();
+    }
+
+    fn refresh_swarm(&mut self) {
+        if let Some(m) = &mut self.modal {
+            if m.pick == Pick::Swarm {
+                m.refresh(self.swarm.items(&self.session));
+            }
+        }
+    }
+
+    fn open_swarm(&mut self) {
+        if self.session.is_empty() {
+            self.notice("There is no session yet.");
+            return;
+        }
+        let mut m = Modal::new(Pick::Swarm, "");
+        m.fill(self.swarm.items(&self.session), "");
+        self.modal = Some(m);
+    }
+
+    fn show_agents(&mut self, j: &Json, want: &str) {
+        let items = protocol::agent_items(j, &self.agent);
+        if !want.is_empty() {
+            if items.iter().any(|a| a.value == want) {
+                self.set_agent(want);
+                return;
+            }
+            self.modal = Some(Modal::new(Pick::Agents, want));
+        }
+        if let Some(m) = &mut self.modal {
+            if m.pick == Pick::Agents {
+                m.fill(items, "The agent list is still loading. It fills in here.");
+            }
+        }
+    }
+
+    fn set_agent(&mut self, name: &str) {
+        let before = std::mem::replace(&mut self.agent, name.to_string());
+        if self.session.is_empty() {
+            return; // the session is created with it
+        }
+        let id = protocol::set_agent(&self.session, name);
+        self.call(id, Call::SetAgent { name: name.to_string(), before });
     }
 
     /// Fill the picker, or switch at once when want is exactly one model's id.
@@ -719,6 +910,9 @@ impl App {
     fn choose(&mut self, pick: Pick, value: String) {
         match pick {
             Pick::Models => self.set_model(&value),
+            Pick::Agents => self.set_agent(&value),
+            Pick::Swarm => self.visit(&value),
+            Pick::Keys => self.keybox = Some(KeyBox::new(&value)),
             Pick::Sessions => {
                 if value != self.session {
                     self.switch(&value);
@@ -731,6 +925,26 @@ impl App {
     /// Keys go to the picker first, then to a question. Returns the ones that
     /// neither of them wants.
     fn on_overlay_key(&mut self, key: Key, now: i64) -> Option<Key> {
+        if let Some(k) = &mut self.keybox {
+            match k.key(key) {
+                secret::Act::Stay => {}
+                secret::Act::Close => self.keybox = None,
+                secret::Act::Save(text) => {
+                    let provider = k.id.clone();
+                    self.keybox = None;
+                    self.call(protocol::save_key(&provider, &text), Call::SaveKey(provider));
+                }
+            }
+            return None;
+        }
+        if let Key::Swarm = key {
+            if self.modal.as_ref().map(|m| m.pick) == Some(Pick::Swarm) {
+                self.modal = None;
+            } else {
+                self.open_swarm();
+            }
+            return None;
+        }
         if let Some(m) = &mut self.modal {
             let pick = m.pick;
             match m.key(key) {
@@ -795,6 +1009,28 @@ impl App {
             None => return,
         };
         let width = layout::input_width(self.cols);
+        if self.mentions.open() {
+            match key {
+                Key::Up => return self.mentions.up(),
+                Key::Down => return self.mentions.down(),
+                Key::Enter | Key::Tab => return self.mentions.choose(&mut self.input),
+                Key::Esc => return self.mentions.dismiss(),
+                _ => {}
+            }
+        }
+        // With nothing typed, these keys leave a subagent's transcript.
+        if self.in_subagent() && self.input.text.is_empty() {
+            match key {
+                Key::Backspace => return self.go_back(),
+                Key::Esc if self.view.below().is_none() => return self.go_back(),
+                _ => {}
+            }
+        }
+        // Pasted text and recalled prompts may hold an @, but don't ask for the list.
+        let quiet = match key {
+            Key::Paste(_) | Key::Up | Key::Down => true,
+            _ => false,
+        };
         match key {
             Key::Char(c) => {
                 let mut b = [0u8; 4];
@@ -830,7 +1066,9 @@ impl App {
                 }
             }
             Key::Interrupt => self.interrupt(),
+            Key::Swarm => {}
         }
+        self.mentions.follow(&self.input, quiet);
     }
 
     /// Ctrl-C stops a running reply. A second one leaves, in case the server is
@@ -872,7 +1110,7 @@ impl App {
     }
 
     fn send(&mut self, text: String) {
-        let id = protocol::prompt(&self.session, &text);
+        let id = protocol::prompt(&self.session, &text, &self.mentions.named(&text));
         self.call(id, Call::Prompt(text));
     }
 
@@ -902,6 +1140,19 @@ impl App {
                 self.modal = Some(Modal::new(Pick::Sessions, rest));
                 self.call(protocol::sessions(&self.folder), Call::Sessions);
             }
+            "/agent" => {
+                if rest.is_empty() {
+                    self.modal = Some(Modal::new(Pick::Agents, ""));
+                }
+                self.call(protocol::agent_list(), Call::Agents(rest.to_string()));
+            }
+            "/swarm" => {
+                if self.in_subagent() {
+                    self.go_back();
+                } else {
+                    self.open_swarm();
+                }
+            }
             "/new" => {
                 if self.conn != Conn::Live {
                     self.notice("Not connected, so there is no new session yet.");
@@ -909,8 +1160,7 @@ impl App {
                 }
                 self.switch("");
                 self.waiting.clear();
-                let model = self.model.clone();
-                self.call(protocol::create_session(&model), Call::Create);
+                self.call(protocol::create_session(&self.model, &self.agent), Call::Create);
             }
             "/diff" => {
                 if self.session.is_empty() {
@@ -921,7 +1171,7 @@ impl App {
                 self.call(protocol::diff(&session), Call::Diff(session));
             }
             "/credits" => self.credits(),
-            "/connect" => self.connect(),
+            "/connect" => self.connect(rest),
             "/allow" => self.answer("once"),
             "/always" => self.answer("always"),
             "/deny" => self.answer("reject"),
@@ -947,27 +1197,56 @@ impl App {
         self.call(id, Call::Answer(ask));
     }
 
-    fn connect(&mut self) {
+    fn connect(&mut self, provider: &str) {
+        if provider.contains(' ') {
+            self.input.forget();
+            self.error("Don't type a key after the command, where it shows. Type /connect and the provider, then paste the key into the box.");
+            return;
+        }
         if self.conn == Conn::Offline {
             self.notice("Connecting.");
             self.begin();
             return;
         }
+        if provider == "list" {
+            self.modal = Some(Modal::new(Pick::Keys, ""));
+            self.call(protocol::providers(), Call::Providers);
+            return;
+        }
+        if !provider.is_empty() {
+            self.keybox = Some(KeyBox::new(&provider.to_lowercase()));
+            return;
+        }
         let server = if self.version.is_empty() { String::from("the server") } else { format!("milkman {}", self.version) };
         self.notice(&format!(
-            "Connected to {}.\nTo add a provider key, set MILKMAN_API_KEY or OPENROUTER_API_KEY and start again.",
+            "Connected to {}.\nTo save an API key, type /connect milkman or /connect openrouter. /connect list shows every provider.",
             server
         ));
     }
 
     fn credits(&mut self) {
         let text = format!(
-            "This session: {}, {} tokens in, {} out.\nYour account balance is at milkmaninc.com.",
+            "This session: {}, {} tokens in, {} out.",
             layout::money(self.cost),
             layout::count(self.tokens_in),
             layout::count(self.tokens_out)
         );
         self.notice(&text);
+        match ffi::account() {
+            0 => self.notice("Start with MILKMAN_API_KEY set to see your balance here. It is also at milkmaninc.com."),
+            n if n == -16 => {} // already on its way
+            n if n < 0 => self.error("Couldn't ask for your balance. Check MILKMAN_API_KEY and MILKMAN_BASE_URL."),
+            _ => {}
+        }
+    }
+
+    fn on_balance(&mut self, status: i32, body: &[u8]) {
+        match protocol::balance(body) {
+            Some(balance) if status == 200 => self.notice(&format!("MilkMan balance: {}", balance)),
+            _ if status == 0 => self.error("Couldn't get your balance: milkmaninc.com didn't answer, or curl isn't installed."),
+            _ if status == 401 => self.error("Couldn't get your balance: MilkMan doesn't accept this MILKMAN_API_KEY."),
+            _ => self.error(&format!("Couldn't get your balance: {}.", protocol::failure(status, body))),
+        }
     }
 
     fn help(&mut self) {
@@ -979,6 +1258,8 @@ impl App {
         out.push_str("\n  Up and Down recall earlier prompts. PgUp and PgDn scroll. Esc returns to the end.");
         out.push_str("\n  Ctrl-Left and Ctrl-Right move by word. Ctrl-A, E, U, K and W edit the line.");
         out.push_str("\n  Ctrl-O shows or clips long tool output and edits.");
+        out.push_str("\n  @ lists files. Tab or Enter puts one in the prompt, and it is sent along.");
+        out.push_str("\n  Ctrl-G shows the subagents. Esc or Backspace returns from one's transcript.");
         out.push_str("\n  Ctrl-C stops a reply, clears the prompt, or quits.");
         self.notice(&out);
     }

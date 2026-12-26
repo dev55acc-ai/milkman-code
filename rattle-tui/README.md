@@ -32,14 +32,21 @@ OPENCODE_PASSWORD=... ./milkman-rattle --server http://127.0.0.1:4096
 | Ctrl-Left, Ctrl-Right | Move by word |
 | Ctrl-A, Ctrl-E, Ctrl-U, Ctrl-K, Ctrl-W | Line start, line end, cut to start, cut to end, cut word |
 | Tab | Complete a slash command |
+| @ | List the files of this folder. Tab or Enter puts one in the prompt, and it is sent along |
+| Ctrl-G | Show the main session and its subagents as a tree |
 | PgUp, PgDn, Esc | Scroll, return to the end |
 | Ctrl-O | Show or clip long tool output and edits |
+| Esc or Backspace, with nothing typed | Return from a subagent's transcript |
 | Ctrl-C | Stop the reply, else clear the prompt, else quit |
 
-Commands: `/models [word or id]`, `/sessions`, `/new`, `/diff`, `/credits`, `/connect`, `/clear`, `/help`,
-`/quit`.
+Commands: `/models [word or id]`, `/sessions`, `/agent [name]`, `/swarm`, `/new`, `/diff`, `/credits`,
+`/connect [provider or list]`, `/clear`, `/help`, `/quit`.
 
-The model and session pickers filter as you type. Up, Down, PgUp and PgDn move, Enter chooses and
+`/connect milkman` or `/connect openrouter` opens a box for an API key, which shows as dots, and saves it
+with the server. `/connect list` shows every provider that takes a key. `/credits` shows what the session
+used and, when `MILKMAN_API_KEY` is set and `curl` is installed, the balance of that key's account.
+
+The pickers filter as you type. Up, Down, PgUp and PgDn move, Enter chooses and
 Esc closes.
 
 When a tool asks for permission, `1` or `a` allows it once, `2` or `A` always, and `3` or `d`

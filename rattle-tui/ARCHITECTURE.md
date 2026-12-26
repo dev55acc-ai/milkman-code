@@ -77,7 +77,12 @@ Only `src/ffi.rt` contains `unsafe`. The rules for the boundary:
 | `rows.rt` | Styled rows, word wrap, and cleaning of untrusted text |
 | `markdown.rt` | Replies: headings, emphasis, code, lists, quotes, fences |
 | `tools.rt` | Tool and diff cards |
-| `modal.rt` | The filterable list behind `/models` and `/sessions` |
+| `table.rt` | Markdown tables: finding them, column widths, borders |
+| `highlight.rt` | Syntax colors for code fences and diffs |
+| `modal.rt` | The filterable list behind every picker |
+| `subagent.rt` | The main session and its subagents as a tree, with their state |
+| `mention.rt` | The file list behind `@`, and the files a prompt names |
+| `secret.rt` | The box that takes a provider key |
 | `ask.rt` | Permission cards and question forms |
 | `layout.rt`, `orbit.rt`, `theme.rt` | One frame: header, body, menu, composer, status |
 
@@ -87,10 +92,45 @@ Each transcript block is laid out into rows of styled spans. A span is a range o
 text, so a long reply isn't stored twice. A row also keeps the Markdown state it started in. When
 text streams in, layout resumes from the last row, so the cost doesn't grow with the reply. While a
 line is still arriving, an opening mark is assumed to close later. When the reply ends it is laid out
-once more, and a mark without a partner is shown as written. Tables are shown as plain text.
+once more, and a mark without a partner is shown as written.
+
+Code is colored by a lexer that takes one line at a time and passes a single byte on, such as "inside a
+block comment". A diff passes on two, one for each side. Only the first 4096 bytes of a line get colors, so
+one endless line stays cheap. The languages are Rust, TypeScript and JavaScript, Python, Go, C and C++,
+shell, and JSON. In a diff the language comes from the file's name, the sign keeps its red or green, and
+unchanged lines are dimmed.
+
+The width of a table's columns depends on all of it. So its rows all start at the same place in the text,
+and more text lays the whole table out again. When it is wider than the screen, the widest columns wrap.
+When even three columns of text a cell don't fit, it is shown as written.
 
 Tool cards show the file or command, `+N -M` for edits, and the first lines. An edit's preview comes
 from the tool's input, so it appears before the edit runs.
+
+## Subagents
+
+A subagent is a session with a `parentID`. The tree starts from `GET /api/session?parentID=`, and
+`session.created` and `session.execution.*` keep it current. `GET /api/session/active` settles who is
+running after a load. The header counts the ones at work.
+
+Opening a subagent loads its transcript like any other session's, but the tree and the questions that wait
+stay. Prompts then go to the subagent. Going back loads the main session again.
+
+## Files
+
+`@` lists the files under the working directory. `rt_files.c` walks it when the list opens, nearest folders
+first, without `.git`, `node_modules`, `target` and the like. It stops at 2000 files, 40,000 entries or
+60 ms. When a prompt is sent, each listed file that it names goes along as an attachment, with its place in
+the text counted in UTF-16 units.
+
+## Keys and the balance
+
+A provider key goes from the box straight into one request to the local server, which stores it. It isn't
+echoed, kept in the prompt history, or put in an argument. An error that could quote it shows only its status.
+
+`/credits` runs `curl` for `GET /me` of the MilkMan API with `MILKMAN_API_KEY`. The key reaches curl on
+stdin, since other users can read arguments, and curl's output is one more pipe in the `poll()` loop. The
+address follows `MILKMAN_BASE_URL`, and must be HTTPS or this machine.
 
 ## Loading and resync
 
@@ -134,16 +174,20 @@ the URI-encoded working directory.
 | --- | --- | --- |
 | `GET /api/info` | | Server version |
 | `GET /api/event` | | Event stream |
-| `POST /api/session` | `{}` or `{model}` | New session, `data.id` |
+| `POST /api/session` | `{model, agent}`, both optional | New session, `data.id` |
 | `GET /api/session?directory=&parentID=null` | | `/sessions`. With `parentID={id}`, subagents |
 | `GET /api/session/{id}` | | Model and usage of an opened session |
 | `GET /api/session/{id}/message?limit=200` | | History, with `order=desc` or `cursor` |
 | `GET /api/session/active` | | Whether the session is running |
 | `GET /api/session/{id}/diff?context=3` | | `/diff`: `data[] {file, patch, additions, deletions, status}` |
-| `POST /api/session/{id}/prompt` | `{text}` | Send. During a reply, it steers that reply |
+| `POST /api/session/{id}/prompt` | `{text}`, and `files[] {uri, name, mention}` | Send. During a reply, it steers that reply |
 | `POST /api/session/{id}/interrupt` | `{}` | Ctrl-C |
 | `GET /api/model`, `GET /api/model/default` | | `/models`, header |
 | `POST /api/session/{id}/model` | `{model:{id,providerID}}` | `/models <id>`, 204 |
+| `GET /api/agent` | | `/agent` |
+| `POST /api/session/{id}/agent` | `{agent}` | Switches the agent, 204. A prompt has no field for it |
+| `GET /api/integration` | | `/connect list` |
+| `POST /api/integration/{id}/connect/key` | `{key}` | Saves a provider key, 204 |
 | `POST /api/session/{id}/permission/{request}/reply` | `{decision}` | `once`, `always` or `reject`, 204 |
 | `POST /api/session/{id}/form/{form}/reply` | `{answer: {key: value}}` | Answers a question, 204 |
 | `DELETE /api/session/{id}/form/{form}` | | Dismisses it |
@@ -167,7 +211,10 @@ seconds the client reconnects. `data.sessionID` says which session an event belo
 | `session.usage.updated` | `cost, tokens` | Session totals |
 | `permission.asked`, `.replied` | `id, action, resources, save` | Card, including from subagents |
 | `form.created`, `.replied`, `.cancelled` | `form.fields` | Question form |
-| `session.created` | `parentID` | Finds subagent sessions |
+| `session.created` | `parentID, agent, title` | Adds a subagent |
+| `session.agent.selected` | `agent` | Header |
+| `session.renamed` | `title` | Tree |
+| `agent.updated`, `integration.updated` | | Fills a picker that opened before the server had its list |
 | `session.retry.scheduled` | `error.message` | Notice |
 
 ## Tests
@@ -181,13 +228,15 @@ local model, and against `tests/mock_server.py`, which splits its stream at awkw
 
 1. **Core engine.** Done: the loop, renderer, client and server handling.
 2. **Full OpenCode wiring.** Done: pickers, history, Markdown, diffs, questions and resync.
-3. **Polish and release.** Account sign-in and credit balance, a subagent tree, direct HTTPS
-   when `milkman` isn't installed, and a release build.
+3. **Polish.** Done: subagent tree, syntax colors, tables, agents, file mentions, provider keys and
+   the credit balance.
+4. **Release.** A release build, and direct HTTPS when `milkman` isn't installed.
 
 ## Limits today
 
 - x86-64 Linux and WSL only, with an unofficial Rattle compiler and unchecked proofs.
-- No syntax highlighting, and Markdown tables aren't aligned.
+- Syntax colors come from a lexer, not a parser, so a type and a constant are told apart by their capitals.
+- `@` lists the first 2000 files. A path beyond those can be typed, but isn't attached.
 - `/diff` covers the last turn, and the server needs a Git folder to track changes.
 - Prompts sent to the same session from another client show only after a load or a reconnect.
-- The balance and sign-in commands only point to the website and environment variables.
+- The balance needs `MILKMAN_API_KEY` in the environment. A key saved with `/connect` isn't read back.

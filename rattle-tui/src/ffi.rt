@@ -35,6 +35,9 @@ unsafe extern "C" {
     fn rt_http_close_all();
     fn rt_server_spawn() -> i32;
     fn rt_server_stop();
+    fn rt_files_scan() -> usize;
+    fn rt_files_take(out: *mut u8, cap: usize) -> usize;
+    fn rt_account_fetch() -> i32;
 }
 
 pub const EV_INPUT: i32 = 1;
@@ -45,6 +48,7 @@ pub const EV_SSE_CLOSED: i32 = 5;
 pub const EV_SERVER_READY: i32 = 6;
 pub const EV_SERVER_EXIT: i32 = 7;
 pub const EV_INPUT_EOF: i32 = 8;
+pub const EV_ACCOUNT: i32 = 9;
 
 pub struct Event {
     pub kind: i32,
@@ -162,6 +166,22 @@ pub fn server_spawn() -> bool {
 
 pub fn server_stop() {
     unsafe { rt_server_stop() }
+}
+
+/// The working directory, and the paths of the files in it.
+pub fn files() -> (String, Vec<String>) {
+    let mut out = vec![0u8; unsafe { rt_files_scan() }];
+    let n = unsafe { rt_files_take(out.as_mut_ptr(), out.len()) };
+    let text = String::from_utf8_lossy(&out[..n]).to_string();
+    let mut lines = text.split('\n');
+    let root = lines.next().unwrap_or("").to_string();
+    // A name that isn't UTF-8 can't be sent.
+    (root, lines.filter(|p| !p.contains('\u{fffd}')).map(|p| p.to_string()).collect())
+}
+
+/// Ask for the account's balance, which arrives as EV_ACCOUNT. 0 means there is no key.
+pub fn account() -> i32 {
+    unsafe { rt_account_fetch() }
 }
 
 /// A parsed JSON document. Lookups on text that wasn't JSON find nothing.
