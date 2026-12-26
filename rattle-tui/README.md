@@ -33,18 +33,25 @@ OPENCODE_PASSWORD=... ./milkman-rattle --server http://127.0.0.1:4096
 | Ctrl-A, Ctrl-E, Ctrl-U, Ctrl-K, Ctrl-W | Line start, line end, cut to start, cut to end, cut word |
 | Tab | Complete a slash command |
 | @ | List the files of this folder. Tab or Enter puts one in the prompt, and it is sent along |
+| Enter, Space in `/mcp` | Connect or disconnect the chosen server |
+| r in `/mcp`, `/lsp`, `/status` | Ask the server again. Type `/` first to filter by a word that starts with r |
 | Ctrl-G | Show the main session and its subagents as a tree |
 | PgUp, PgDn, Esc | Scroll, return to the end |
 | Ctrl-O | Show or clip long tool output and edits |
 | Esc or Backspace, with nothing typed | Return from a subagent's transcript |
 | Ctrl-C | Stop the reply, else clear the prompt, else quit |
 
-Commands: `/models [word or id]`, `/sessions`, `/agent [name]`, `/swarm`, `/new`, `/diff`, `/credits`,
-`/connect [provider or list]`, `/clear`, `/help`, `/quit`.
+Commands: `/models [word or id]`, `/sessions`, `/agent [name]`, `/swarm`, `/mcp`, `/lsp`, `/status`, `/new`, `/diff`,
+`/credits`, `/connect [provider or list]`, `/clear`, `/help`, `/quit`.
 
 `/connect milkman` or `/connect openrouter` opens a box for an API key, which shows as dots, and saves it
 with the server. `/connect list` shows every provider that takes a key. `/credits` shows what the session
 used and, when `MILKMAN_API_KEY` is set and `curl` is installed, the balance of that key's account.
+
+`/mcp` lists the MCP servers of this folder with their state and any error. The header counts those that are
+connected, failed or need a sign-in. Turning one on or off lasts until the server restarts; `opencode.json`
+decides how it starts. `/lsp` lists the language servers in the config. The MilkMan server can't run them yet, so
+there are no diagnostics. `/status` shows the whole setup on one screen, and Enter opens the list behind a row.
 
 The pickers filter as you type. Up, Down, PgUp and PgDn move, Enter chooses and
 Esc closes.

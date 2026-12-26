@@ -17,6 +17,8 @@ mod orbit;
 mod protocol;
 mod rows;
 mod secret;
+mod services;
+mod status;
 mod subagent;
 mod table;
 mod theme;
@@ -25,7 +27,7 @@ mod viewport;
 
 use std::process::ExitCode;
 
-const VERSION: &str = "0.4.0";
+const VERSION: &str = "0.5.0";
 
 const HELP: &str = "milkman-rattle: MilkMan in your terminal
 

@@ -80,6 +80,8 @@ Only `src/ffi.rt` contains `unsafe`. The rules for the boundary:
 | `table.rt` | Markdown tables: finding them, column widths, borders |
 | `highlight.rt` | Syntax colors for code fences and diffs |
 | `modal.rt` | The filterable list behind every picker |
+| `services.rt` | MCP servers, language servers and plugins: state, wording and one request at a time |
+| `status.rt` | The rows of `/status` |
 | `subagent.rt` | The main session and its subagents as a tree, with their state |
 | `mention.rt` | The file list behind `@`, and the files a prompt names |
 | `secret.rt` | The box that takes a provider key |
@@ -115,6 +117,21 @@ running after a load. The header counts the ones at work.
 
 Opening a subagent loads its transcript like any other session's, but the tree and the questions that wait
 stay. Prompts then go to the subagent. Going back loads the main session again.
+
+## MCP, language servers and status
+
+An MCP server is `connected`, `pending`, `disabled`, `failed` or `needs_auth`. The first `GET /api/mcp` for a
+folder can be empty, because the server loads the config after it answers. The events that follow fill the list.
+Only one request for it is on its way at a time, and news that comes meanwhile asks once more. Connecting can
+take as long as the MCP server does. The row says so, and a second press is ignored. A disconnect isn't written to the
+config. Signing in needs a browser, so the row names `milkman mcp auth` instead.
+
+The v2 server has no language server runtime. It parses `lsp` in the config, but nothing in `packages/core` starts
+one: `edit.ts`, `write.ts` and `file-mutation.ts` have a TODO in that place. There is no LSP or diagnostics route.
+`lsp.updated` is declared in `packages/schema/src/lsp-event.ts`, but never published. So `/lsp` shows the configured
+servers as not running, and there are no error or warning counts. Those need the runtime in the server first.
+
+`/status` holds no state of its own. Its rows are built from the app's state for each frame while it is open.
 
 ## Files
 
@@ -172,7 +189,7 @@ the URI-encoded working directory.
 
 | Request | Body | Used for |
 | --- | --- | --- |
-| `GET /api/info` | | Server version |
+| `GET /api/info` | | Server version, `pid` and `urls[]` |
 | `GET /api/event` | | Event stream |
 | `POST /api/session` | `{model, agent}`, both optional | New session, `data.id` |
 | `GET /api/session?directory=&parentID=null` | | `/sessions`. With `parentID={id}`, subagents |
@@ -186,6 +203,10 @@ the URI-encoded working directory.
 | `POST /api/session/{id}/model` | `{model:{id,providerID}}` | `/models <id>`, 204 |
 | `GET /api/agent` | | `/agent` |
 | `POST /api/session/{id}/agent` | `{agent}` | Switches the agent, 204. A prompt has no field for it |
+| `GET /api/mcp` | | `/mcp` and header: `data[] {name, title, status: {status, error}}` |
+| `POST /api/experimental/mcp/{server}/connect`, `/disconnect` | | 204 once the server has settled, 404 for an unknown name |
+| `GET /api/config` | | `/lsp`: `[] {type, path, info.lsp}`, lowest priority first |
+| `GET /api/plugin`, `GET /api/provider` | | `/status`. Provider settings can hold keys, and are never read |
 | `GET /api/integration` | | `/connect list` |
 | `POST /api/integration/{id}/connect/key` | `{key}` | Saves a provider key, 204 |
 | `POST /api/session/{id}/permission/{request}/reply` | `{decision}` | `once`, `always` or `reject`, 204 |
@@ -215,6 +236,8 @@ seconds the client reconnects. `data.sessionID` says which session an event belo
 | `session.agent.selected` | `agent` | Header |
 | `session.renamed` | `title` | Tree |
 | `agent.updated`, `integration.updated` | | Fills a picker that opened before the server had its list |
+| `mcp.status.changed` | | Asks for `GET /api/mcp` again. The event names the server, but not its state |
+| `config.updated`, `plugin.updated`, `provider.updated` | | Refreshes an open `/lsp` or `/status` |
 | `session.retry.scheduled` | `error.message` | Notice |
 
 ## Tests
@@ -234,6 +257,7 @@ local model, and against `tests/mock_server.py`, which splits its stream at awkw
 
 ## Limits today
 
+- No LSP diagnostics, since the server doesn't run language servers.
 - x86-64 Linux and WSL only, with an unofficial Rattle compiler and unchecked proofs.
 - Syntax colors come from a lexer, not a parser, so a type and a constant are told apart by their capitals.
 - `@` lists the first 2000 files. A path beyond those can be typed, but isn't attached.

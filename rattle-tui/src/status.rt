@@ -1,0 +1,90 @@
+//! The /status list: one row for each part of the setup, read from live state.
+//! Enter on a row opens the list behind it.
+
+use crate::app::{App, Conn};
+use crate::layout;
+use crate::modal::Item;
+use crate::services;
+use crate::services::State;
+use crate::theme;
+
+/// value is the command that Enter runs. Other rows get a name of their own, so
+/// that a refresh finds the row again.
+fn row(name: &str, about: String, value: &str, detail: &str, tone: u32) -> Item {
+    Item {
+        value: if value.is_empty() { format!("-{}", name) } else { value.to_string() },
+        name: format!("{:<13}", name),
+        about: about.replace('\n', " "),
+        detail: detail.to_string(),
+        tone,
+        here: false,
+    }
+}
+
+pub fn items(app: &App) -> Vec<Item> {
+    let mut out = Vec::new();
+    let (state, tone) = match app.conn {
+        Conn::Live => ("● live", theme::GREEN),
+        Conn::Offline => ("○ offline", theme::RED),
+        _ => ("◌ connecting", theme::GOLD),
+    };
+    let mut server = format!("milkman {}", if app.version.is_empty() { "…" } else { &app.version });
+    if app.pid > 0 {
+        server.push_str(&format!("  pid {}", app.pid));
+    }
+    if !app.url.is_empty() {
+        server.push_str(&format!("  {}", app.url));
+    }
+    out.push(row("Server", server, "", state, tone));
+    if !app.folder.is_empty() {
+        out.push(row("Folder", app.folder.clone(), "", "", theme::DIM));
+    }
+    let model = if app.model.is_empty() { String::from("none chosen") } else { app.model.clone() };
+    out.push(row("Model", model, "/models", "", theme::DIM));
+    let agent = if app.agent.is_empty() { String::from("the server's default") } else { app.agent.clone() };
+    out.push(row("Agent", agent, "/agent", "", theme::DIM));
+    let (state, tone) = if app.busy { ("● working", theme::VIOLET) } else { ("○ idle", theme::DIM) };
+    let session = if app.session.is_empty() { String::from("none yet") } else { app.session.clone() };
+    out.push(row("Session", session, "/sessions", state, tone));
+    let used = format!(
+        "{} tokens in, {} out, {}",
+        layout::count(app.tokens_in),
+        layout::count(app.tokens_out),
+        layout::money(app.cost)
+    );
+    out.push(row("Usage", used, "", "", theme::DIM));
+
+    let (up, bad, auth) = (app.mcp.count(State::Connected), app.mcp.count(State::Failed), app.mcp.count(State::NeedsAuth));
+    let (state, tone) = if bad > 0 {
+        ("● failed", theme::RED)
+    } else if auth > 0 {
+        ("● needs sign-in", theme::GOLD)
+    } else if up > 0 {
+        ("● connected", theme::GREEN)
+    } else {
+        ("", theme::DIM)
+    };
+    out.push(row("MCP servers", app.mcp.summary(), "/mcp", state, tone));
+    let languages = match &app.languages {
+        Some(list) => services::language_summary(list),
+        None => String::from("…"),
+    };
+    out.push(row("LSP servers", languages, "/lsp", "", theme::DIM));
+    let working = app.swarm.running();
+    let all = app.swarm.count();
+    let agents = if all == 0 { String::from("none") } else { format!("{} working, {} in all", working, all) };
+    let (state, tone) = if working > 0 { ("● running", theme::VIOLET) } else { ("", theme::DIM) };
+    out.push(row("Subagents", agents, "/swarm", state, tone));
+    let (plugins, bad) = match &app.plugins {
+        Some(p) => (p.summary(), !p.failed.is_empty()),
+        None => (String::from("…"), false),
+    };
+    out.push(row("Plugins", plugins, "", if bad { "● failed" } else { "" }, theme::RED));
+    let providers = match &app.providers {
+        Some(list) if list.is_empty() => String::from("none"),
+        Some(list) => list.join(", "),
+        None => String::from("…"),
+    };
+    out.push(row("Providers", providers, "/connect list", "", theme::DIM));
+    out
+}

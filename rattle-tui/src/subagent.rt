@@ -83,6 +83,10 @@ impl Swarm {
         self.agents.iter().filter(|a| a.status == Status::Running).count()
     }
 
+    pub fn count(&self) -> usize {
+        self.agents.len()
+    }
+
     /// The tree as rows of a list.
     pub fn items(&self, current: &str) -> Vec<Item> {
         let title = if self.title.is_empty() { "this conversation" } else { self.title.as_str() };

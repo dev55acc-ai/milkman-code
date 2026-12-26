@@ -9,7 +9,7 @@ import queue
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import parse_qs
+from urllib.parse import parse_qs, unquote
 
 SID = "ses_mock"
 
@@ -33,6 +33,14 @@ class Mock(ThreadingHTTPServer):
         self.account = []  # Authorization headers of balance requests
         self.created = 0
         self.creates = []
+        self.mcp = []  # as in GET /api/mcp
+        self.mcp_errors = {}  # what connecting to a server ends with
+        self.settle = threading.Event()  # connecting waits for this
+        self.settle.set()
+        self.config = []
+        self.plugins = [{"source": {"type": "builtin"}, "state": {"status": "active"}, "id": f"b{i}"} for i in range(3)]
+        self.providers = [{"id": "p", "name": "Mock AI", "activation": "enabled", "settings": {"apiKey": "sk-S3cret"}},
+                          {"id": "q", "name": "Off AI", "activation": "disabled"}]
         self.down = False  # refuse the event stream
         self.done = threading.Event()
         self.stop = threading.Event()
@@ -45,6 +53,24 @@ class Mock(ThreadingHTTPServer):
             data = {"sessionID": SID, **data}
         frame = {"id": "evt_x", "type": kind, "data": data}
         self.raw(f"data: {json.dumps(frame, ensure_ascii=False)}\n\n".encode())
+
+    def mcp_set(self, name, status, error=None, title=None):
+        row = {"name": name, "status": {"status": status, **({"error": error} if error else {})}, **({"title": title} if title else {})}
+        self.mcp = sorted([r for r in self.mcp if r["name"] != name] + [row], key=lambda r: r["name"])
+        self.event("mcp.status.changed", server=name)
+
+    def mcp_move(self, name, verb):
+        """Connect or disconnect as the real server does: the reply waits until it has settled."""
+        if not any(r["name"] == name for r in self.mcp):
+            return 404, {"message": f"MCP server not found: {name}"}
+        if verb == "disconnect":
+            self.mcp_set(name, "disabled")
+            return 204, None
+        self.mcp_set(name, "pending")
+        self.settle.wait(10)
+        error = self.mcp_errors.get(name)
+        self.mcp_set(name, "failed" if error else "connected", error)
+        return 204, None
 
     def add(self, kind, sid=SID, **data):
         """Store a message, as the real server does once it is complete."""
@@ -300,6 +326,17 @@ class Handler(BaseHTTPRequestHandler):
         s.directories.add(self.headers.get("x-opencode-directory"))
         if self.path == "/api/info":
             return self.answer(200, {"version": "mock", "pid": 1, "urls": [], "paths": {"tmp": "/tmp"}})
+        if self.path == "/api/mcp":
+            return self.answer(200, {"data": s.mcp})
+        if self.path.startswith("/api/experimental/mcp/"):
+            name, verb = self.path.split("/")[4:]
+            return self.answer(*s.mcp_move(unquote(name), verb))
+        if self.path == "/api/config":
+            return self.answer(200, s.config)
+        if self.path == "/api/plugin":
+            return self.answer(200, {"data": s.plugins})
+        if self.path == "/api/provider":
+            return self.answer(200, {"data": s.providers})
         if self.path == "/api/agent":
             agents = [("build", "Build", "primary", False, "Does the work"), ("explore", "Explore", "subagent", False, "Looks around"),
                       ("title", "Title", "primary", True, None), ("plan", "Plan", "primary", False, "Plans without changing files")]

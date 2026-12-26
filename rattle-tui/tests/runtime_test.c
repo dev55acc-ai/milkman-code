@@ -205,6 +205,27 @@ int main(void) {
     CHECK(str_is(d, "b.2", "z"));
     CHECK(rt_clock_ms() > 1700000000000);
     rt_json_free(d);
+    /* Members by position, for names that hold dots, escapes or a leading #. */
+    d = J("{\"lsp\":{\"rust\":{\"command\":[\"ra\"]},\"a.b\":{\"disabled\":true},\"\\u00e9\\\"\":{\"command\":[\"x\",\"y\"]},\"#0\":7},\"l\":[{\"k\":1}]}");
+    const char *keys[] = {"rust", "a.b", "\xc3\xa9\"", "#0"};
+    for (int i = 0; i < 4; i++) {
+        char path[16];
+        uint8_t key[16];
+        int n = snprintf(path, sizeof path, "lsp.#%d", i);
+        int64_t len = rt_json_key(d, (const uint8_t *)path, (size_t)n, key, sizeof key);
+        CHECK(len == (int64_t)strlen(keys[i]) && memcmp(key, keys[i], (size_t)len) == 0);
+    }
+    CHECK(str_is(d, "lsp.#0.command.0", "ra"));
+    CHECK(str_is(d, "lsp.#2.command.1", "y"));
+    CHECK(rt_json_num(d, (const uint8_t *)"l.0.#0", 6, 1, &v) && v == 1);
+    CHECK(rt_json_key(d, (const uint8_t *)"lsp.#4", 6, NULL, 0) == -1);
+    CHECK(rt_json_key(d, (const uint8_t *)"lsp.#", 5, NULL, 0) == -1);
+    CHECK(rt_json_key(d, (const uint8_t *)"lsp.#x", 6, NULL, 0) == -1);
+    CHECK(rt_json_key(d, (const uint8_t *)"lsp.#99999999999999999999", 25, NULL, 0) == -1);
+    CHECK(rt_json_key(d, (const uint8_t *)"l.0", 3, NULL, 0) == -1);
+    CHECK(rt_json_key(d, (const uint8_t *)"", 0, NULL, 0) == -1);
+    CHECK(rt_json_key(d, (const uint8_t *)"lsp.#0", 6, NULL, 0) == 4);
+    rt_json_free(d);
     const char *bad[] = {"", "{", "{\"a\":1,}", "[1 2]", "\"\\x\"", "\"\\u12g4\"", "01", "tru", "{} {}", "\"a\nb\"", "{\"a\" 1}", "-"};
     for (size_t i = 0; i < sizeof bad / sizeof *bad; i++) CHECK(J(bad[i]) == 0);
     char deep[2001];

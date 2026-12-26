@@ -1,0 +1,188 @@
+//! What the server works with besides models: MCP servers, language servers,
+//! plugins and providers, as it last reported them.
+
+use crate::modal::Item;
+use crate::theme;
+
+/// Keeps one request of a kind on its way at a time. News that comes meanwhile
+/// asks once more afterwards, so a burst of events costs only a few requests.
+pub struct Fetch {
+    asking: bool,
+    again: bool,
+}
+
+impl Fetch {
+    pub fn new() -> Fetch {
+        Fetch { asking: false, again: false }
+    }
+
+    /// Whether to send a request now.
+    pub fn start(&mut self) -> bool {
+        self.again = self.asking;
+        let now = !self.asking;
+        self.asking = true;
+        now
+    }
+
+    /// The reply came. Returns whether it is out of date already.
+    pub fn done(&mut self) -> bool {
+        self.asking = false;
+        std::mem::take(&mut self.again)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum State {
+    Connected,
+    Pending,
+    Disabled,
+    Failed,
+    NeedsAuth,
+}
+
+pub struct Server {
+    pub name: String,
+    pub title: String, // what a connected server calls itself
+    pub error: String,
+    pub state: State,
+}
+
+pub struct Mcp {
+    pub servers: Vec<Server>,
+    pub fetch: Fetch,
+    moving: Vec<(String, bool)>, // being connected (true) or disconnected
+}
+
+impl Mcp {
+    pub fn new() -> Mcp {
+        Mcp { servers: Vec::new(), fetch: Fetch::new(), moving: Vec::new() }
+    }
+
+    pub fn count(&self, state: State) -> usize {
+        self.servers.iter().filter(|s| s.state == state).count()
+    }
+
+    /// Start to turn a server on or off. Returns which, or None when it is busy.
+    pub fn toggle(&mut self, name: &str) -> Option<bool> {
+        if self.moving.iter().any(|m| m.0 == name) {
+            return None;
+        }
+        let state = self.servers.iter().find(|s| s.name == name)?.state;
+        if state == State::Pending {
+            return None;
+        }
+        let connect = state != State::Connected;
+        self.moving.push((name.to_string(), connect));
+        Some(connect)
+    }
+
+    pub fn toggled(&mut self, name: &str) {
+        self.moving.retain(|m| m.0 != name);
+    }
+
+    pub fn items(&self) -> Vec<Item> {
+        let mut out = Vec::new();
+        for s in self.servers.iter() {
+            let moving = self.moving.iter().find(|m| m.0 == s.name).map(|m| m.1);
+            let (detail, tone) = match (moving, s.state) {
+                (Some(false), _) => ("◌ disconnecting", theme::GOLD),
+                (Some(true), _) | (None, State::Pending) => ("◌ connecting", theme::GOLD),
+                (None, State::Connected) => ("● connected", theme::GREEN),
+                (None, State::Disabled) => ("○ disabled", theme::DIM),
+                (None, State::Failed) => ("● failed", theme::RED),
+                (None, State::NeedsAuth) => ("● needs sign-in", theme::GOLD),
+            };
+            let about = match s.state {
+                State::Failed => s.error.replace('\n', " "),
+                State::NeedsAuth => format!("{}. To sign in, run: milkman mcp auth{}", s.error.replace('\n', " "), argument(&s.name)),
+                _ if s.title == s.name => String::new(),
+                _ => s.title.replace('\n', " "),
+            };
+            out.push(Item {
+                value: s.name.clone(),
+                name: s.name.replace('\n', " "),
+                about,
+                detail: detail.to_string(),
+                tone,
+                here: false,
+            });
+        }
+        out
+    }
+
+    pub fn summary(&self) -> String {
+        let states = [
+            (State::Connected, "connected"),
+            (State::Pending, "connecting"),
+            (State::Failed, "failed"),
+            (State::NeedsAuth, "needs sign-in"),
+            (State::Disabled, "disabled"),
+        ];
+        let mut parts = Vec::new();
+        for (state, word) in states.iter() {
+            let n = self.count(*state);
+            if n > 0 {
+                parts.push(format!("{} {}", n, word));
+            }
+        }
+        if parts.is_empty() { String::from("none set up") } else { parts.join(", ") }
+    }
+}
+
+/// A name to add to a shell command. The command asks when there is none, so
+/// one that would need quotes is left out.
+fn argument(name: &str) -> String {
+    let plain = |c: char| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.';
+    if name.chars().all(plain) && !name.starts_with('-') { format!(" {}", name) } else { String::new() }
+}
+
+/// A language server from the config. The v2 server reads these, but has nothing
+/// that runs them, so there is no state to show beyond the setting.
+pub struct Language {
+    pub name: String,
+    pub command: String,
+    pub files: String,
+    pub disabled: bool,
+}
+
+pub fn language_items(list: &[Language]) -> Vec<Item> {
+    let mut out = Vec::new();
+    for l in list.iter() {
+        let about = if l.files.is_empty() { l.command.clone() } else { format!("{}  {}", l.command, l.files) };
+        out.push(Item {
+            value: l.name.clone(),
+            name: l.name.replace('\n', " "),
+            about: about.replace('\n', " ").trim().to_string(),
+            detail: String::from(if l.disabled { "○ disabled" } else { "○ not running" }),
+            tone: theme::DIM,
+            here: false,
+        });
+    }
+    out
+}
+
+pub fn language_summary(list: &[Language]) -> String {
+    let on = list.iter().filter(|l| !l.disabled).count();
+    let off = list.len() - on;
+    match (on, off) {
+        (0, 0) => String::from("none set up"),
+        (n, 0) => format!("{} configured, none running", n),
+        (n, off) => format!("{} configured, none running, {} disabled", n, off),
+    }
+}
+
+pub struct Plugins {
+    pub builtin: usize,
+    pub added: usize,
+    pub failed: Vec<String>, // names
+}
+
+impl Plugins {
+    pub fn summary(&self) -> String {
+        let mut out = format!("{} added, {} built in", self.added, self.builtin);
+        if !self.failed.is_empty() {
+            out.push_str(&format!(", failed: {}", self.failed.join(", ")));
+        }
+        out
+    }
+}

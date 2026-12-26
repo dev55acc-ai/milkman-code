@@ -6,6 +6,8 @@ use crate::ffi;
 use crate::ffi::Json;
 use crate::mention::Mention;
 use crate::modal::Item;
+use crate::services::{Language, Plugins, Server};
+use crate::services;
 use crate::subagent::{Agent, Status};
 use crate::theme;
 use crate::tools::Card;
@@ -25,6 +27,11 @@ pub enum Call {
     SetAgent { name: String, before: String },
     Providers,
     SaveKey(String),
+    Mcp,
+    McpToggle { name: String, connect: bool },
+    Config,
+    Plugins,
+    ProviderNames,
     Answer(Ask),
     FormAnswer(String),
     FormCancel,
@@ -44,6 +51,8 @@ pub enum Update {
     ModelsChanged,
     AgentsChanged,
     ProvidersChanged,
+    McpChanged,
+    SetupChanged, // the config, plugins or providers
     ChildCreated(Agent),
     Renamed(String),
     AgentChanged(String),
@@ -80,6 +89,8 @@ pub fn decode(frame: &[u8]) -> Incoming {
         "model.updated" => Update::ModelsChanged,
         "agent.updated" => Update::AgentsChanged,
         "integration.updated" => Update::ProvidersChanged,
+        "mcp.status.changed" => Update::McpChanged,
+        "config.updated" | "plugin.updated" | "provider.updated" => Update::SetupChanged,
         "session.created" => Update::ChildCreated(Agent {
             id: j.text("data.sessionID"),
             parent: j.text("data.parentID"),
@@ -504,6 +515,98 @@ fn ago(ms: i64) -> String {
     }
 }
 
+// ---- setup ----
+
+pub fn mcp_servers(j: &Json) -> Vec<Server> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < j.count("data") {
+        let text = |f: &str| j.text(&format!("data.{}.{}", i, f));
+        out.push(Server {
+            name: text("name"),
+            title: text("title"),
+            error: text("status.error"),
+            state: match text("status.status").as_str() {
+                "connected" => services::State::Connected,
+                "pending" => services::State::Pending,
+                "disabled" => services::State::Disabled,
+                "needs_auth" => services::State::NeedsAuth,
+                _ => services::State::Failed,
+            },
+        });
+        i += 1;
+    }
+    out
+}
+
+/// Language servers from all config files. A later file wins, by server, and a
+/// plain true or false replaces the whole list.
+pub fn languages(j: &Json) -> Vec<Language> {
+    let mut out: Vec<Language> = Vec::new();
+    let mut i = 0;
+    while i < j.count("") {
+        let at = format!("{}.info.lsp", i);
+        i += 1;
+        let whole = j.raw(&at);
+        if whole == "true" || whole == "false" {
+            out.clear();
+            if whole == "true" {
+                let command = String::from("turned on with \"lsp\": true");
+                out.push(Language { name: String::from("built-in servers"), command, files: String::new(), disabled: false });
+            }
+            continue;
+        }
+        let mut k = 0;
+        while k < j.count(&at) {
+            let one = format!("{}.#{}", at, k);
+            k += 1;
+            let name = j.key(&one);
+            out.retain(|l| l.name != name);
+            out.push(Language {
+                name,
+                command: texts(j, &format!("{}.command", one)).join(" "),
+                files: texts(j, &format!("{}.extensions", one)).join(" "),
+                disabled: flag(j, &format!("{}.disabled", one)),
+            });
+        }
+    }
+    out
+}
+
+pub fn plugin_counts(j: &Json) -> Plugins {
+    let mut out = Plugins { builtin: 0, added: 0, failed: Vec::new() };
+    let mut i = 0;
+    while i < j.count("data") {
+        let text = |f: &str| j.text(&format!("data.{}.{}", i, f));
+        if text("source.type") == "builtin" {
+            out.builtin += 1;
+        } else {
+            out.added += 1;
+        }
+        if text("state.status") == "failed" {
+            // One that failed to load has no id yet.
+            let names = [text("id"), text("source.target"), text("source.path")];
+            let name = names.iter().find(|n| !n.is_empty());
+            out.failed.push(name.map_or(String::from("unnamed"), |n| n.clone()));
+        }
+        i += 1;
+    }
+    out
+}
+
+/// The names of the providers that are on. The reply holds keys too, and those stay unread.
+pub fn enabled_providers(j: &Json) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < j.count("data") {
+        if j.text(&format!("data.{}.activation", i)) != "disabled" {
+            out.push(j.text(&format!("data.{}.name", i)));
+        }
+        i += 1;
+    }
+    out
+}
+
 // ---- history ----
 
 pub const PAGE: usize = 200; // the most that the server sends at once
@@ -731,6 +834,29 @@ pub fn escape(path: &str) -> String {
         }
     }
     out
+}
+
+pub fn mcp() -> i32 {
+    ffi::http("GET", "/api/mcp", "")
+}
+
+/// Connect or disconnect. The reply comes once the server has settled, which can take a while.
+pub fn mcp_toggle(name: &str, connect: bool) -> i32 {
+    let name = escape(name).replace("/", "%2F");
+    let verb = if connect { "connect" } else { "disconnect" };
+    ffi::http("POST", &format!("/api/experimental/mcp/{}/{}", name, verb), "")
+}
+
+pub fn config() -> i32 {
+    ffi::http("GET", "/api/config", "")
+}
+
+pub fn plugins() -> i32 {
+    ffi::http("GET", "/api/plugin", "")
+}
+
+pub fn provider_names() -> i32 {
+    ffi::http("GET", "/api/provider", "")
 }
 
 pub fn agent_list() -> i32 {
