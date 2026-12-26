@@ -10,6 +10,16 @@ pub const RULE: u32 = 0x3a3426;
 pub const RED: u32 = 0xff6b6b;
 pub const GREEN: u32 = 0x7fd88f;
 
+pub const LILAC: u32 = 0xc9b3ff; // inline code
+pub const PILL: u32 = 0x241d38;
+pub const CODE: u32 = 0xd8d2c2;
+pub const CODE_BG: u32 = 0x12101a;
+pub const BRIGHT: u32 = 0xfffaf0; // bold text
+pub const ADD_BG: u32 = 0x0c2113;
+pub const DEL_BG: u32 = 0x2b1013;
+pub const PICK: u32 = 0x35294f; // the chosen row in a list
+pub const INK: u32 = 0x120e04; // text on gold
+
 pub const PLAIN: i32 = 0;
 pub const BOLD: i32 = 1;
 pub const ITALIC: i32 = 2;

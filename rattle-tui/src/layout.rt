@@ -2,9 +2,11 @@
 //! renderer sends only what changed.
 
 use crate::app::{App, Conn};
+use crate::ask;
 use crate::ffi;
 use crate::input;
 use crate::orbit;
+use crate::rows::Row;
 use crate::theme;
 use crate::viewport;
 
@@ -15,6 +17,8 @@ const PROMPT_X: usize = 3;
 pub struct Rows {
     pub body: usize,
     pub body_h: usize,
+    pub card: usize,
+    pub card_h: usize,
     pub input: usize,
     pub input_h: usize,
     pub rules: bool,
@@ -24,7 +28,8 @@ pub fn input_width(cols: usize) -> usize {
     if cols > PROMPT_X + 2 { cols - PROMPT_X - 1 } else { 1 }
 }
 
-pub fn rows(rows: usize, input_lines: usize) -> Rows {
+/// card is the height that a waiting question would like.
+pub fn rows(rows: usize, input_lines: usize, card: usize) -> Rows {
     let rules = rows >= 9;
     let fixed = if rules { 4 } else { 2 };
     let room = if rows > fixed + 1 { rows - fixed - 1 } else { 1 };
@@ -33,14 +38,20 @@ pub fn rows(rows: usize, input_lines: usize) -> Rows {
         input_h = room;
     }
     let body = if rules { 2 } else { 1 };
-    let body_h = if rows > fixed + input_h { rows - fixed - input_h } else { 0 };
-    Rows { body, body_h, input: body + body_h + if rules { 1 } else { 0 }, input_h, rules }
+    let free = if rows > fixed + input_h { rows - fixed - input_h } else { 0 };
+    // Keep a little of the transcript in view while a question waits.
+    let most = if free > 6 { free - 3 } else { free };
+    let card_h = if card > most { most } else { card };
+    let body_h = free - card_h;
+    let card = body + body_h;
+    Rows { body, body_h, card, card_h, input: card + card_h + if rules { 1 } else { 0 }, input_h, rules }
 }
 
 pub fn draw(app: &mut App, now: i64) {
     let cols = app.cols;
     let lines = app.input.lines(input_width(cols));
-    let r = rows(app.rows, lines.len());
+    let (card, focus, typing) = question(app, if cols > 4 { cols - 4 } else { 1 });
+    let r = rows(app.rows, lines.len(), card.len());
     app.view.resize(cols, r.body_h);
     ffi::screen_clear(theme::BG);
 
@@ -55,9 +66,39 @@ pub fn draw(app: &mut App, now: i64) {
         app.view.draw(r.body, now);
     }
     menu(app, &r);
-    let cursor = composer(app, &r, &lines);
+    let mut cursor = composer(app, &r, &lines);
+    if r.card_h > 0 {
+        let dropped = if focus + 2 >= r.card_h && card.len() > r.card_h && r.card_h > 2 { focus + 3 - r.card_h } else { 0 };
+        let shown = ask::fit(card, focus, r.card_h);
+        for (i, row) in shown.iter().enumerate() {
+            ffi::put(0, r.card + i, "▌", theme::GOLD, theme::BG, theme::BOLD, 1);
+            row.draw("", 2, r.card + i, if cols > 3 { cols - 3 } else { 1 });
+        }
+        if let Some(x) = typing {
+            cursor = Some((if x + 2 < cols { x + 2 } else { cols - 1 }, r.card + focus - dropped));
+        } else if app.asks.is_empty() {
+            cursor = None;
+        }
+    }
+    if let Some(m) = &mut app.modal {
+        // A small window gives the picker all but the header and the status.
+        let (y, room) = if r.body_h + r.card_h >= 8 { (r.body, r.body_h + r.card_h) } else { (1, if app.rows > 2 { app.rows - 2 } else { 0 }) };
+        cursor = m.draw(cols, y, room);
+    }
     status(app, now);
     ffi::present(cursor);
+}
+
+/// The card for whatever waits for an answer, the row that must stay in view and
+/// the column of the cursor.
+fn question(app: &App, width: usize) -> (Vec<Row>, usize, Option<usize>) {
+    if let Some(a) = app.asks.first() {
+        return (a.rows(app.asks.len() - 1, app.input.text.is_empty(), width), 0, None);
+    }
+    match app.forms.first() {
+        Some(f) => f.rows(width),
+        None => (Vec::new(), 0, None),
+    }
 }
 
 fn rule(y: usize, cols: usize) {
@@ -79,6 +120,7 @@ fn header(app: &App, now: i64) {
     let (label, color) = match app.conn {
         Conn::Live => ("● LIVE", theme::GREEN),
         Conn::Connecting => (if now / 400 % 2 == 0 { "● CONNECTING" } else { "○ CONNECTING" }, theme::GOLD),
+        Conn::Reconnecting => (if now / 400 % 2 == 0 { "● RECONNECTING" } else { "○ RECONNECTING" }, theme::GOLD),
         Conn::Offline => ("○ OFFLINE", theme::RED),
     };
     x += ffi::put(x, 0, label, color, theme::BG, theme::BOLD, cols) + 2;
@@ -158,6 +200,8 @@ fn status(app: &App, now: i64) {
     let mut x = 1;
     if !app.asks.is_empty() {
         x += ffi::put(x, y, "waiting for you: /allow  /always  /deny", theme::GOLD, theme::BG, theme::BOLD, cols);
+    } else if !app.forms.is_empty() {
+        x += ffi::put(x, y, "waiting for your answer", theme::GOLD, theme::BG, theme::BOLD, cols);
     } else if app.busy {
         x += ffi::put(x, y, viewport::spinner(now), theme::VIOLET, theme::BG, theme::BOLD, 1) + 1;
         let word = if app.stopping { "stopping" } else { "working" };

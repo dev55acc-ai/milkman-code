@@ -16,6 +16,7 @@ import time
 import unicodedata
 
 CSI = re.compile(rb"\x1b\[([?<>=]?)([0-9;]*)([@-~])")
+PLAIN = (0xFFFFFF, 0, frozenset())
 MODES = {"1049", "7", "2004", "25", "2026"}
 
 
@@ -36,8 +37,13 @@ class Screen:
 
     def resize(self, cols, rows):
         self.cols, self.rows = cols, rows
-        self.cells = [[" "] * cols for _ in range(rows)]
+        self.blank()
         self.x = self.y = 0
+
+    def blank(self):
+        self.cells = [[" "] * self.cols for _ in range(self.rows)]
+        self.styles = [[PLAIN] * self.cols for _ in range(self.rows)]
+        self.style = PLAIN
 
     def feed(self, data):
         data = self.rest + data
@@ -76,9 +82,45 @@ class Screen:
             self.x, self.y = x - 1, y - 1
         elif private == "" and final == "J" and args == "2":
             self.clears += 1
-            self.cells = [[" "] * self.cols for _ in range(self.rows)]
-        elif not (private == "" and final == "m"):
+            self.blank()
+        elif private == "" and final == "m":
+            self.sgr([int(v or 0) for v in args.split(";")])
+        else:
             raise AssertionError(f"unexpected sequence ESC[{private}{args}{final}")
+
+    def sgr(self, v):
+        fg, bg, attrs = self.style
+        i = 0
+        while i < len(v):
+            if v[i] == 0:
+                fg, bg, attrs = PLAIN
+            elif v[i] in (1, 3, 7):
+                attrs |= {v[i]}
+            elif v[i] in (38, 48) and v[i + 1] == 2:
+                color = v[i + 2] << 16 | v[i + 3] << 8 | v[i + 4]
+                fg, bg = (color, bg) if v[i] == 38 else (fg, color)
+                i += 4
+            else:
+                raise AssertionError(f"unknown style {v}")
+            i += 1
+        self.style = fg, bg, attrs
+
+    def find(self, text, after=0):
+        """Row and column of text, looking down from a row."""
+        for y in range(after, self.rows):
+            row = [c or "\0" for c in self.cells[y]]
+            for x in range(self.cols):
+                if row[x] == text[0] and "".join(row[x:]).replace("\0", "").startswith(text):
+                    return y, x
+        raise AssertionError(f"{text!r} isn't on screen:\n{self.text()}")
+
+    def look(self, text, after=0):
+        """Foreground, background and attributes of text, which must have one style."""
+        y, x = self.find(text, after)
+        n = sum(width(c) for c in text)
+        styles = {self.styles[y][x + i] for i in range(n) if self.cells[y][x + i] not in (" ", "")}
+        assert len(styles) == 1, f"{text!r} has {len(styles)} styles"
+        return styles.pop()
 
     def char(self, c):
         w = width(c)
@@ -96,6 +138,8 @@ class Screen:
         if end < self.cols and row[end] == "":
             row[end] = " "
         row[self.x] = c
+        for x in range(self.x, end):
+            self.styles[self.y][x] = self.style
         if w == 2:
             row[self.x + 1] = ""
         self.x = end

@@ -33,10 +33,18 @@ OPENCODE_PASSWORD=... ./milkman-rattle --server http://127.0.0.1:4096
 | Ctrl-A, Ctrl-E, Ctrl-U, Ctrl-K, Ctrl-W | Line start, line end, cut to start, cut to end, cut word |
 | Tab | Complete a slash command |
 | PgUp, PgDn, Esc | Scroll, return to the end |
+| Ctrl-O | Show or clip long tool output and edits |
 | Ctrl-C | Stop the reply, else clear the prompt, else quit |
 
-Commands: `/models [word or id]`, `/sessions`, `/credits`, `/connect`, `/clear`, `/help`, `/quit`. When a
-tool asks for permission: `/allow`, `/always`, `/deny`.
+Commands: `/models [word or id]`, `/sessions`, `/new`, `/diff`, `/credits`, `/connect`, `/clear`, `/help`,
+`/quit`.
+
+The model and session pickers filter as you type. Up, Down, PgUp and PgDn move, Enter chooses and
+Esc closes.
+
+When a tool asks for permission, `1` or `a` allows it once, `2` or `A` always, and `3` or `d`
+rejects it. These keys work while the prompt is empty, so a draft is never taken for an answer.
+`/allow`, `/always` and `/deny` do the same.
 
 ## Test
 

@@ -1,8 +1,12 @@
 //! The OpenCode v2 API as this client uses it: request paths and bodies, and
 //! server events decoded into an enum. No other module knows the JSON's shape.
 
+use crate::ask::{Ask, Choice, Field, Form, Type, When};
 use crate::ffi;
 use crate::ffi::Json;
+use crate::modal::Item;
+use crate::tools::Card;
+use crate::viewport::{Entry, Kind, State};
 
 /// What a pending request was for.
 pub enum Call {
@@ -12,9 +16,19 @@ pub enum Call {
     Interrupt,
     DefaultModel,
     Models(String),
-    SetModel(String),
+    SetModel { name: String, before: String },
     Sessions,
-    Reply,
+    Answer(Ask),
+    FormAnswer(String),
+    FormCancel,
+    Diff(String),
+    // Loading a session. The number tells replies to an older load apart.
+    Session(i64),
+    History(i64),
+    Active(i64),
+    Children(i64),
+    Asks(i64),
+    Forms(i64),
 }
 
 pub enum Update {
@@ -31,13 +45,13 @@ pub enum Update {
     TextEnd { key: String, text: String },
     Thinking { key: String, delta: String },
     ThinkingEnd { key: String, text: String },
-    ToolNamed { key: String, name: String },
-    ToolCalled { key: String, name: String, input: String },
-    ToolDone { key: String, output: String },
-    ToolFailed { key: String, error: String },
+    Tool { key: String, card: Card },
+    ToolDone { key: String, ok: bool, output: String },
     Usage { cost: i64, input: i64, output: i64 },
-    Asked { id: String, action: String, what: String },
+    Asked(Ask),
     Answered { id: String },
+    FormAsked(Form),
+    FormClosed { id: String },
     Other,
 }
 
@@ -63,25 +77,28 @@ pub fn decode(frame: &[u8]) -> Incoming {
         "session.text.ended" => Update::TextEnd { key: part(&j, "text"), text: j.text("data.text") },
         "session.reasoning.delta" => Update::Thinking { key: part(&j, "think"), delta: j.text("data.delta") },
         "session.reasoning.ended" => Update::ThinkingEnd { key: part(&j, "think"), text: j.text("data.text") },
-        "session.tool.input.started" => Update::ToolNamed { key: j.text("data.id"), name: j.text("data.name") },
+        "session.tool.input.started" => Update::Tool { key: j.text("data.id"), card: Card::new(&j.text("data.name"), "") },
         "session.tool.called" => {
-            Update::ToolCalled { key: j.text("data.id"), name: j.text("data.name"), input: tool_input(&j) }
+            Update::Tool { key: j.text("data.id"), card: card(&j, "data.input", &j.text("data.name")) }
         }
-        "session.tool.success" => Update::ToolDone { key: j.text("data.id"), output: j.text("data.content.0.text") },
-        "session.tool.failed" => Update::ToolFailed { key: j.text("data.id"), error: j.text("data.error.message") },
+        "session.tool.success" => {
+            Update::ToolDone { key: j.text("data.id"), ok: passed(&j, "data.metadata"), output: output(&j, "data.content") }
+        }
+        "session.tool.failed" => {
+            Update::ToolDone { key: j.text("data.id"), ok: false, output: j.text("data.error.message") }
+        }
         "session.usage.updated" => Update::Usage {
             cost: number(&j, "data.cost", 1_000_000),
-            input: number(&j, "data.tokens.input", 1)
-                + number(&j, "data.tokens.cache.read", 1)
-                + number(&j, "data.tokens.cache.write", 1),
-            output: number(&j, "data.tokens.output", 1) + number(&j, "data.tokens.reasoning", 1),
+            input: tokens_in(&j, "data.tokens"),
+            output: tokens_out(&j, "data.tokens"),
         },
-        "permission.asked" => Update::Asked {
-            id: j.text("data.id"),
-            action: j.text("data.action"),
-            what: j.text("data.resources.0"),
-        },
+        "permission.asked" => Update::Asked(ask(&j, "data")),
         "permission.replied" => Update::Answered { id: j.text("data.requestID") },
+        "form.created" => {
+            let session = j.text("data.form.sessionID");
+            return Incoming { session, update: Update::FormAsked(form(&j, "data.form")) };
+        }
+        "form.replied" | "form.cancelled" => Update::FormClosed { id: j.text("data.id") },
         _ => Update::Other,
     };
     Incoming { session: j.text("data.sessionID"), update }
@@ -104,23 +121,67 @@ pub fn model_of(j: &Json, path: &str) -> String {
     format!("{}/{}", j.text(&format!("{}.providerID", path)), id)
 }
 
+fn tokens_in(j: &Json, at: &str) -> i64 {
+    number(j, &format!("{}.input", at), 1)
+        + number(j, &format!("{}.cache.read", at), 1)
+        + number(j, &format!("{}.cache.write", at), 1)
+}
+
+fn tokens_out(j: &Json, at: &str) -> i64 {
+    number(j, &format!("{}.output", at), 1) + number(j, &format!("{}.reasoning", at), 1)
+}
+
+fn flag(j: &Json, path: &str) -> bool {
+    j.raw(path) == "true"
+}
+
+fn texts(j: &Json, path: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while let Some(s) = j.str(&format!("{}.{}", path, i)) {
+        out.push(s);
+        i += 1;
+    }
+    out
+}
+
+// ---- tools ----
+
+/// A call as a card: the file or command, and the change it makes.
+fn card(j: &Json, at: &str, name: &str) -> Card {
+    let field = |f: &str| j.str(&format!("{}.{}", at, f));
+    let mut card = Card::new(name, &summary(j, at));
+    if let Some(patch) = field("patchText") {
+        card.arg = String::new();
+        card.patch(&patch);
+    } else if let (Some(old), Some(new)) = (field("oldString"), field("newString")) {
+        card.replaced(&old, &new);
+    } else if let (Some(_), Some(content)) = (field("path").or(field("filePath")), field("content")) {
+        card.written(&content);
+    }
+    card
+}
+
 /// The one input field worth showing, or the start of the raw JSON.
-fn tool_input(j: &Json) -> String {
-    let fields = ["command", "filePath", "path", "pattern", "url", "query", "description"];
+fn summary(j: &Json, at: &str) -> String {
+    let fields = ["command", "filePath", "path", "pattern", "url", "query", "questions.0.question", "description", "name"];
     let mut shown = String::new();
     for f in fields.iter() {
-        if let Some(v) = j.str(&format!("data.input.{}", f)) {
+        if let Some(v) = j.str(&format!("{}.{}", at, f)) {
             shown = v;
             break;
         }
     }
     if shown.is_empty() {
-        shown = j.raw("data.input");
+        shown = j.raw(at);
+        if shown == "{}" {
+            return String::new();
+        }
     }
     let mut out = String::new();
     let mut n = 0;
     for c in shown.chars() {
-        if n == 200 {
+        if n == 300 {
             out.push('…');
             break;
         }
@@ -128,6 +189,370 @@ fn tool_input(j: &Json) -> String {
         n += 1;
     }
     out
+}
+
+/// A command can finish and still fail.
+fn passed(j: &Json, metadata: &str) -> bool {
+    j.num(&format!("{}.exit", metadata), 1).unwrap_or(0) == 0
+}
+
+fn output(j: &Json, path: &str) -> String {
+    let total = j.count(path);
+    let mut out = String::new();
+    let mut i = 0;
+    while i < total {
+        if let Some(text) = j.str(&format!("{}.{}.text", path, i)) {
+            if !out.is_empty() && !out.ends_with('\n') {
+                out.push('\n');
+            }
+            out.push_str(&text);
+        }
+        i += 1;
+    }
+    out
+}
+
+/// The files a turn changed, one card each.
+pub fn diffs(j: &Json) -> Vec<Card> {
+    let mut out = Vec::new();
+    let total = j.count("data");
+    let mut i = 0;
+    while i < total {
+        let at = format!("data.{}", i);
+        let mut card = Card::new(&j.text(&format!("{}.file", at)), "");
+        card.patch(&j.text(&format!("{}.patch", at)));
+        // The server's counts hold even when it cut the patch short.
+        card.plus = number(j, &format!("{}.additions", at), 1) as usize;
+        card.minus = number(j, &format!("{}.deletions", at), 1) as usize;
+        card.note = j.text(&format!("{}.status", at));
+        if flag(j, &format!("{}.more", at)) {
+            card.note.push_str(", shown in part");
+        }
+        out.push(card);
+        i += 1;
+    }
+    out
+}
+
+// ---- questions ----
+
+fn ask(j: &Json, at: &str) -> Ask {
+    Ask {
+        id: j.text(&format!("{}.id", at)),
+        session: j.text(&format!("{}.sessionID", at)),
+        action: j.text(&format!("{}.action", at)),
+        resources: texts(j, &format!("{}.resources", at)),
+        save: texts(j, &format!("{}.save", at)),
+    }
+}
+
+pub fn asks(j: &Json) -> Vec<Ask> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < j.count("data") {
+        out.push(ask(j, &format!("data.{}", i)));
+        i += 1;
+    }
+    out
+}
+
+pub fn forms(j: &Json) -> Vec<Form> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < j.count("data") {
+        out.push(form(j, &format!("data.{}", i)));
+        i += 1;
+    }
+    out
+}
+
+fn form(j: &Json, at: &str) -> Form {
+    let mut fields = Vec::new();
+    let total = j.count(&format!("{}.fields", at));
+    let mut i = 0;
+    while i < total {
+        let f = format!("{}.fields.{}", at, i);
+        fields.push(field(j, &f));
+        i += 1;
+    }
+    Form::new(
+        j.text(&format!("{}.id", at)),
+        j.text(&format!("{}.sessionID", at)),
+        j.text(&format!("{}.title", at)),
+        fields,
+    )
+}
+
+/// A value as text, whatever its type.
+fn plain(j: &Json, path: &str) -> String {
+    match j.str(path) {
+        Some(s) => s,
+        None => j.raw(path),
+    }
+}
+
+fn field(j: &Json, at: &str) -> Field {
+    let text = |f: &str| j.text(&format!("{}.{}", at, f));
+    let kind = match text("type").as_str() {
+        "number" => Type::Number,
+        "integer" => Type::Integer,
+        "boolean" => Type::YesNo,
+        "multiselect" => Type::Many,
+        "external" => Type::Link,
+        _ => Type::Text,
+    };
+    let mut choices = Vec::new();
+    let mut about = text("description");
+    let mut required = flag(j, &format!("{}.required", at));
+    if kind == Type::YesNo {
+        choices.push(Choice { value: String::from("true"), label: String::from("Yes"), about: String::new() });
+        choices.push(Choice { value: String::from("false"), label: String::from("No"), about: String::new() });
+        required = true;
+    } else if kind == Type::Link {
+        about = format!("{}\nOpen {}", about, text("url")).trim().to_string();
+        choices.push(Choice { value: String::from("true"), label: String::from("Done"), about: String::new() });
+        required = true;
+    } else {
+        let mut i = 0;
+        while i < j.count(&format!("{}.options", at)) {
+            let o = format!("{}.options.{}", at, i);
+            choices.push(Choice {
+                value: j.text(&format!("{}.value", o)),
+                label: j.text(&format!("{}.label", o)),
+                about: j.text(&format!("{}.description", o)),
+            });
+            i += 1;
+        }
+    }
+    let mut when = Vec::new();
+    let mut i = 0;
+    while i < j.count(&format!("{}.when", at)) {
+        let w = format!("{}.when.{}", at, i);
+        when.push(When {
+            key: j.text(&format!("{}.key", w)),
+            equal: j.text(&format!("{}.op", w)) == "eq",
+            value: plain(j, &format!("{}.value", w)),
+        });
+        i += 1;
+    }
+    let default = format!("{}.default", at);
+    let mut preset = Vec::new();
+    if kind == Type::Many {
+        preset = texts(j, &default);
+    } else {
+        let v = plain(j, &default);
+        if !v.is_empty() {
+            preset.push(v);
+        }
+    }
+    let custom = flag(j, &format!("{}.custom", at));
+    let hidden = flag(j, &format!("{}.hidden", at)) && !preset.is_empty();
+    Field { key: text("key"), kind, title: text("title"), about, required, hidden, custom, choices, when, preset }
+}
+
+// ---- lists ----
+
+pub fn model_items(j: &Json, current: &str) -> Vec<Item> {
+    let total = j.count("data");
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < total {
+        let at = format!("data.{}", i);
+        let value = model_of(j, &at);
+        let mut detail = String::new();
+        let context = number(j, &format!("{}.limit.context", at), 1);
+        if context > 0 {
+            detail = format!("{} context", crate::layout::count(context));
+        }
+        // Prices are dollars for a million tokens.
+        let cost = |side: &str| j.num(&format!("{}.cost.0.{}", at, side), 1_000_000);
+        if let (Some(a), Some(b)) = (cost("input"), cost("output")) {
+            let price = if a + b == 0 { String::from("free") } else { format!("{} in {} out", dollars(a), dollars(b)) };
+            detail = if detail.is_empty() { price } else { format!("{}  {}", detail, price) };
+        }
+        let name = j.text(&format!("{}.name", at));
+        out.push(Item {
+            here: value == current,
+            name: if name.is_empty() { value.clone() } else { name },
+            about: value.clone(),
+            value,
+            detail,
+        });
+        i += 1;
+    }
+    out
+}
+
+fn dollars(micros: i64) -> String {
+    if micros > 0 && micros < 10_000 {
+        return crate::layout::money(micros);
+    }
+    let cents = (micros + 5_000) / 10_000;
+    format!("${}.{:02}", cents / 100, cents % 100)
+}
+
+pub fn session_items(j: &Json, current: &str, now: i64) -> Vec<Item> {
+    let total = j.count("data");
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < total {
+        let at = format!("data.{}", i);
+        let id = j.text(&format!("{}.id", at));
+        let title = j.text(&format!("{}.title", at));
+        out.push(Item {
+            here: id == current,
+            name: if title.is_empty() { String::from("Untitled") } else { title.replace('\n', " ") },
+            about: id.clone(),
+            value: id,
+            detail: ago(now - number(j, &format!("{}.time.updated", at), 1)),
+        });
+        i += 1;
+    }
+    out
+}
+
+fn ago(ms: i64) -> String {
+    let minutes = ms / 60_000;
+    if minutes < 1 {
+        String::from("just now")
+    } else if minutes < 60 {
+        format!("{}m ago", minutes)
+    } else if minutes < 1440 {
+        format!("{}h ago", minutes / 60)
+    } else {
+        format!("{}d ago", minutes / 1440)
+    }
+}
+
+// ---- history ----
+
+pub const PAGE: usize = 200; // the most that the server sends at once
+
+pub struct Usage {
+    pub cost: i64,
+    pub input: i64,
+    pub output: i64,
+}
+
+pub fn usage(j: &Json) -> Usage {
+    Usage { cost: number(j, "data.cost", 1_000_000), input: tokens_in(j, "data.tokens"), output: tokens_out(j, "data.tokens") }
+}
+
+/// Whether the server lists this session as running.
+pub fn active(j: &Json, session: &str) -> bool {
+    !j.raw(&format!("data.{}", session)).is_empty()
+}
+
+/// Child sessions that are still running.
+pub fn running(j: &Json) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < j.count("data") {
+        let at = format!("data.{}", i);
+        let busy = number(j, &format!("{}.time.busy", at), 1);
+        if busy > 0 && busy >= number(j, &format!("{}.time.idle", at), 1) {
+            out.push(j.text(&format!("{}.id", at)));
+        }
+        i += 1;
+    }
+    out
+}
+
+/// One page of messages, which come newest first, as transcript entries in the
+/// order they happened. Keys are the same as those of live events.
+pub fn history(j: &Json) -> Vec<Entry> {
+    let mut out = Vec::new();
+    let mut i = j.count("data");
+    while i > 0 {
+        i -= 1;
+        let at = format!("data.{}", i);
+        let id = j.text(&format!("{}.id", at));
+        let text = |f: &str| j.text(&format!("{}.{}", at, f));
+        match text("type").as_str() {
+            "user" => {
+                let mut shown = text("text");
+                let files = j.count(&format!("{}.files", at));
+                if files > 0 {
+                    shown.push_str(&format!("\n[{} attached]", files));
+                }
+                say(&mut out, Kind::User, id, shown);
+            }
+            "assistant" => assistant(j, &at, &id, &mut out),
+            "shell" => {
+                let mut card = Card::new("shell", &text("command").replace('\n', " "));
+                card.output(&text("output.output"));
+                let state = match text("status").as_str() {
+                    "running" => State::Running,
+                    "exited" if number(j, &format!("{}.exit", at), 1) == 0 => State::Done,
+                    _ => State::Failed,
+                };
+                out.push(Entry { kind: Kind::Tool, key: id, text: String::new(), card: Some(card), state });
+            }
+            "compaction" => {
+                if text("status") == "completed" {
+                    say(&mut out, Kind::Notice, id, String::from("Earlier messages were summarized to make room."));
+                }
+            }
+            "idle" => match text("outcome").as_str() {
+                "failed" => say(&mut out, Kind::Error, id, failed(&text("error.message"))),
+                "interrupted" => say(&mut out, Kind::Notice, id, String::from(STOPPED)),
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+    out
+}
+
+pub const STOPPED: &str = "Stopped.";
+
+pub fn failed(why: &str) -> String {
+    if why.is_empty() { String::from("The reply failed.") } else { why.to_string() }
+}
+
+fn say(out: &mut Vec<Entry>, kind: Kind, key: String, text: String) {
+    if !text.trim().is_empty() {
+        out.push(Entry { kind, key, text, card: None, state: State::Done });
+    }
+}
+
+fn assistant(j: &Json, at: &str, id: &str, out: &mut Vec<Entry>) {
+    // Events number a message's text and reasoning parts separately.
+    let mut texts = 0;
+    let mut thoughts = 0;
+    let total = j.count(&format!("{}.content", at));
+    let mut i = 0;
+    while i < total {
+        let c = format!("{}.content.{}", at, i);
+        let text = j.text(&format!("{}.text", c));
+        match j.text(&format!("{}.type", c)).as_str() {
+            "text" => {
+                say(out, Kind::Reply, format!("text:{}:{}", id, texts), text);
+                texts += 1;
+            }
+            "reasoning" => {
+                say(out, Kind::Thinking, format!("think:{}:{}", id, thoughts), text);
+                thoughts += 1;
+            }
+            "tool" => {
+                let mut card = card(j, &format!("{}.state.input", c), &j.text(&format!("{}.name", c)));
+                let state = match j.text(&format!("{}.state.status", c)).as_str() {
+                    "completed" => {
+                        card.output(&output(j, &format!("{}.state.content", c)));
+                        if passed(j, &format!("{}.state.metadata", c)) { State::Done } else { State::Failed }
+                    }
+                    "error" => {
+                        card.output(&j.text(&format!("{}.state.error.message", c)));
+                        State::Failed
+                    }
+                    _ => State::Running,
+                };
+                out.push(Entry { kind: Kind::Tool, key: j.text(&format!("{}.id", c)), text: String::new(), card: Some(card), state });
+            }
+            _ => {}
+        }
+        i += 1;
+    }
 }
 
 /// The message in an error reply, or the status when it has none.
@@ -191,12 +616,69 @@ pub fn events() -> i32 {
     ffi::sse_open("/api/event")
 }
 
-pub fn create_session() -> i32 {
-    ffi::http("POST", "/api/session", "{}")
+/// A new session, on the model that is in use now if there is one.
+pub fn create_session(model: &str) -> i32 {
+    let body = match model.find('/') {
+        Some(i) => model_body(&model[..i], &model[i + 1..]),
+        None => String::from("{}"),
+    };
+    ffi::http("POST", "/api/session", &body)
 }
 
-pub fn sessions() -> i32 {
-    ffi::http("GET", "/api/session", "")
+/// Sessions in this folder, newest first, without those of subagents.
+pub fn sessions(folder: &str) -> i32 {
+    let mut path = String::from("/api/session?limit=200&parentID=null");
+    if !folder.is_empty() {
+        path.push_str("&directory=");
+        for b in folder.bytes() {
+            if b.is_ascii_alphanumeric() || b == b'/' || b == b'-' || b == b'_' || b == b'.' {
+                path.push(b as char);
+            } else {
+                path.push_str(&format!("%{:02X}", b));
+            }
+        }
+    }
+    ffi::http("GET", &path, "")
+}
+
+pub fn children(session: &str) -> i32 {
+    ffi::http("GET", &format!("/api/session?parentID={}", session), "")
+}
+
+pub fn session(session: &str) -> i32 {
+    ffi::http("GET", &format!("/api/session/{}", session), "")
+}
+
+pub fn active_sessions() -> i32 {
+    ffi::http("GET", "/api/session/active", "")
+}
+
+/// A page of messages from the newest back. The cursor is empty for the first.
+pub fn messages(session: &str, cursor: &str) -> i32 {
+    let more = if cursor.is_empty() { String::from("order=desc") } else { format!("cursor={}", cursor) };
+    ffi::http("GET", &format!("/api/session/{}/message?limit={}&{}", session, PAGE, more), "")
+}
+
+/// What the last turn changed.
+pub fn diff(session: &str) -> i32 {
+    ffi::http("GET", &format!("/api/session/{}/diff?context=3", session), "")
+}
+
+/// Requests that wait for an answer anywhere in this folder.
+pub fn pending_asks() -> i32 {
+    ffi::http("GET", "/api/permission/request", "")
+}
+
+pub fn pending_forms() -> i32 {
+    ffi::http("GET", "/api/form", "")
+}
+
+pub fn answer_form(session: &str, id: &str, body: &str) -> i32 {
+    ffi::http("POST", &format!("/api/session/{}/form/{}/reply", session, id), body)
+}
+
+pub fn cancel_form(session: &str, id: &str) -> i32 {
+    ffi::http("DELETE", &format!("/api/session/{}/form/{}", session, id), "")
 }
 
 pub fn models() -> i32 {
@@ -217,8 +699,11 @@ pub fn interrupt(session: &str) -> i32 {
 
 /// Model ids may contain slashes. The provider is the part before the first one.
 pub fn set_model(session: &str, provider: &str, id: &str) -> i32 {
-    let body = format!("{{\"model\":{{\"id\":{},\"providerID\":{}}}}}", quote(id), quote(provider));
-    ffi::http("POST", &format!("/api/session/{}/model", session), &body)
+    ffi::http("POST", &format!("/api/session/{}/model", session), &model_body(provider, id))
+}
+
+fn model_body(provider: &str, id: &str) -> String {
+    format!("{{\"model\":{{\"id\":{},\"providerID\":{}}}}}", quote(id), quote(provider))
 }
 
 pub fn answer(session: &str, request: &str, decision: &str) -> i32 {

@@ -1,0 +1,407 @@
+//! Markdown for replies, laid out into rows. Layout is incremental: each row keeps
+//! the state it started in, so streamed text only lays out the last row again.
+//!
+//! While a line is still arriving, an opening mark counts as closed later on. Once
+//! the line is whole, a mark with no partner is shown as it was written.
+
+use crate::ffi;
+use crate::rows::{lit, Row, Span};
+use crate::theme;
+
+#[derive(Clone, Copy)]
+pub struct State {
+    start: bool,  // at the start of a source line
+    fence: usize, // length of the open code fence, or 0
+    tilde: bool,  // it is made of ~ rather than backticks
+    diff: bool,   // its language is diff
+    tint: u8,     // in a diff: 1 added, 2 removed, 3 hunk
+    head: u8,
+    quote: bool,
+    hang: usize, // indent of continued rows
+    bold: bool,
+    italic: bool,
+    code: usize, // backticks around the open inline code, or 0
+    escaped: bool,
+}
+
+impl State {
+    pub fn new() -> State {
+        State {
+            start: true,
+            fence: 0,
+            tilde: false,
+            diff: false,
+            tint: 0,
+            head: 0,
+            quote: false,
+            hang: 0,
+            bold: false,
+            italic: false,
+            code: 0,
+            escaped: false,
+        }
+    }
+
+    fn next_line(&self) -> State {
+        let mut st = State::new();
+        st.fence = self.fence;
+        st.tilde = self.tilde;
+        st.diff = self.diff;
+        st
+    }
+
+    /// Text color, background and attributes.
+    fn style(&self) -> (u32, u32, i32) {
+        if self.code > 0 {
+            return (theme::LILAC, theme::PILL, theme::PLAIN);
+        }
+        let mut attrs = theme::PLAIN;
+        let mut fg = theme::TEXT;
+        if self.quote {
+            fg = theme::DIM;
+        }
+        if self.bold {
+            fg = theme::BRIGHT;
+            attrs |= theme::BOLD;
+        }
+        if self.italic {
+            attrs |= theme::ITALIC;
+        }
+        if self.head > 0 {
+            fg = if self.head < 3 { theme::GOLD } else { theme::VIOLET };
+            attrs |= theme::BOLD;
+        }
+        (fg, theme::BG, attrs)
+    }
+}
+
+/// Lay out text into rows, resuming from the last row that is already there.
+/// done says that no more text will come.
+pub fn layout(text: &str, done: bool, width: usize, rows: &mut Vec<Row>) {
+    let (mut i, mut st) = match rows.pop() {
+        Some(r) => (r.at, r.st),
+        None => (0, State::new()),
+    };
+    loop {
+        let end = text[i..].find('\n').map_or(text.len(), |n| i + n);
+        let whole = done || end < text.len();
+        if st.fence > 0 {
+            code_line(text, i, end, width, &mut st, rows);
+        } else {
+            prose_line(text, i, end, whole, width, &mut st, rows);
+        }
+        if end == text.len() {
+            break;
+        }
+        i = end + 1;
+        st = st.next_line();
+    }
+}
+
+/// How many times byte b repeats at i.
+fn run(text: &str, i: usize, b: u8) -> usize {
+    let t = text.as_bytes();
+    let mut n = 0;
+    while i + n < t.len() && t[i + n] == b {
+        n += 1;
+    }
+    n
+}
+
+fn code_line(text: &str, from: usize, end: usize, width: usize, st: &mut State, rows: &mut Vec<Row>) {
+    let line = &text[from..end];
+    if st.start {
+        let mark = line.trim();
+        let b = if st.tilde { b'~' } else { b'`' };
+        if mark.len() >= st.fence && run(mark, 0, b) == mark.len() {
+            let mut row = Row::new(from, *st, theme::CODE_BG);
+            let rest = if width > 1 { width - 1 } else { 0 };
+            row.spans.push(lit(&format!("╰{}", "─".repeat(rest)), theme::RULE, theme::PLAIN));
+            rows.push(row);
+            st.fence = 0;
+            st.diff = false;
+            return;
+        }
+        st.tint = 0;
+        if st.diff {
+            st.tint = match line.as_bytes().first() {
+                Some(b'+') => 1,
+                Some(b'-') => 2,
+                Some(b'@') => 3,
+                _ => 0,
+            };
+        }
+    }
+    let (fg, fill) = match st.tint {
+        1 => (theme::GREEN, theme::ADD_BG),
+        2 => (theme::RED, theme::DEL_BG),
+        3 => (theme::VIOLET, theme::CODE_BG),
+        _ => (theme::CODE, theme::CODE_BG),
+    };
+    let framed = width >= 8;
+    let room = if framed { width - 2 } else { width };
+    let mut row = Row::new(from, *st, fill);
+    let mut s = from;
+    let mut w = 0;
+    st.start = false;
+    for (k, c) in line.char_indices() {
+        let i = from + k;
+        let cw = ffi::width(c);
+        if w + cw > room && w > 0 {
+            code_row(&mut row, framed, s, i, fg);
+            rows.push(row);
+            row = Row::new(i, *st, fill);
+            s = i;
+            w = 0;
+        }
+        w += cw;
+    }
+    code_row(&mut row, framed, s, end, fg);
+    rows.push(row);
+}
+
+fn code_row(row: &mut Row, framed: bool, from: usize, to: usize, fg: u32) {
+    if framed {
+        row.spans.push(lit("│ ", theme::RULE, theme::PLAIN));
+    }
+    if from < to {
+        row.spans.push(Span { from, to, lit: String::new(), fg, bg: theme::BG, attrs: theme::PLAIN });
+    }
+}
+
+fn prose_line(text: &str, from: usize, end: usize, whole: bool, width: usize, st: &mut State, rows: &mut Vec<Row>) {
+    let mut row = Row::new(from, *st, theme::BG);
+    let mut at = from;
+    if st.start {
+        st.start = false;
+        let line = &text[from..end];
+        let body = line.trim_start();
+        let indent = line.len() - body.len();
+        let first = body.as_bytes().first().copied().unwrap_or(0);
+
+        if first == b'`' || first == b'~' {
+            let n = run(body, 0, first);
+            if n >= 3 && !body[n..].contains('`') {
+                let lang = body[n..].trim();
+                let label = if lang.is_empty() { String::from("╭") } else { format!("╭─ {} ", lang) };
+                let used = ffi::text_width(&label);
+                row.fill = theme::CODE_BG;
+                if lang.is_empty() {
+                    row.spans.push(lit("╭", theme::RULE, theme::PLAIN));
+                } else {
+                    row.spans.push(lit("╭─ ", theme::RULE, theme::PLAIN));
+                    row.spans.push(lit(&format!("{} ", lang), theme::GOLD, theme::PLAIN));
+                }
+                if used < width {
+                    row.spans.push(lit(&"─".repeat(width - used), theme::RULE, theme::PLAIN));
+                }
+                rows.push(row);
+                st.fence = n;
+                st.tilde = first == b'~';
+                st.diff = lang == "diff" || lang == "patch";
+                return;
+            }
+        }
+        if whole && (first == b'-' || first == b'*' || first == b'_') {
+            let marks = body.replace(' ', "");
+            if marks.len() >= 3 && run(&marks, 0, first) == marks.len() {
+                row.spans.push(lit(&"─".repeat(width), theme::RULE, theme::PLAIN));
+                rows.push(row);
+                return;
+            }
+        }
+        if first == b'#' {
+            let n = run(body, 0, b'#');
+            if n <= 6 && body[n..].starts_with(' ') {
+                st.head = n as u8;
+                at = from + indent + n + 1;
+            }
+        } else if first == b'>' {
+            st.quote = true;
+            at = from + indent + 1;
+            if text[at..end].starts_with(' ') {
+                at += 1;
+            }
+        } else if let Some((mark, used)) = bullet(body) {
+            let shown = format!("{}{} ", " ".repeat(indent), mark);
+            let hang = ffi::text_width(&shown);
+            if hang + 8 <= width {
+                st.hang = hang;
+                row.spans.push(lit(&shown, theme::GOLD, theme::PLAIN));
+                at = from + indent + used;
+            }
+        }
+        if st.quote && width >= 8 {
+            st.hang = 2;
+            row.spans.push(lit("│ ", theme::VIOLET, theme::PLAIN));
+        }
+    } else {
+        lead(&mut row, st);
+    }
+    inline(text, at, end, whole, width, st, row, rows);
+}
+
+/// What a continued row starts with.
+fn lead(row: &mut Row, st: &State) {
+    if st.quote && st.hang > 0 {
+        row.spans.push(lit("│ ", theme::VIOLET, theme::PLAIN));
+    } else if st.hang > 0 {
+        row.spans.push(lit(&" ".repeat(st.hang), theme::TEXT, theme::PLAIN));
+    }
+}
+
+/// A list marker as shown, and the bytes it takes in the source.
+fn bullet(body: &str) -> Option<(String, usize)> {
+    let t = body.as_bytes();
+    if t.len() >= 2 && (t[0] == b'-' || t[0] == b'*' || t[0] == b'+') && t[1] == b' ' {
+        return Some((String::from("•"), 2));
+    }
+    let mut n = 0;
+    while n < t.len() && n < 9 && t[n].is_ascii_digit() {
+        n += 1;
+    }
+    if n > 0 && n + 1 < t.len() && (t[n] == b'.' || t[n] == b')') && t[n + 1] == b' ' {
+        return Some((body[..n + 1].to_string(), n + 2));
+    }
+    None
+}
+
+fn flush(row: &mut Row, from: usize, to: usize, st: &State) {
+    if from < to {
+        let (fg, bg, attrs) = st.style();
+        row.spans.push(Span { from, to, lit: String::new(), fg, bg, attrs });
+    }
+}
+
+/// Where a row could still break: the last space on it.
+#[derive(Clone, Copy)]
+struct Break {
+    at: usize,
+    spans: usize,
+    from: usize,
+    st: State,
+}
+
+fn inline(text: &str, at: usize, end: usize, whole: bool, width: usize, st: &mut State, first: Row, rows: &mut Vec<Row>) {
+    let mut row = first;
+    let base = st.hang;
+    let mut w = base;
+    let mut s = at; // start of the open span
+    let mut i = at;
+    let mut space: Option<Break> = None;
+    while i < end {
+        if let Some((n, next)) = mark(text, i, s, end, whole, st) {
+            flush(&mut row, s, i, st);
+            *st = next;
+            i += n;
+            s = i;
+            continue;
+        }
+        let c = match text[i..].chars().next() {
+            Some(c) => c,
+            None => break,
+        };
+        let cw = ffi::width(c);
+        if w + cw > width && w > base {
+            // Break here, or go back to the last space and lay out from there.
+            let mut next = i;
+            if c == ' ' {
+                flush(&mut row, s, i, st);
+                next = i + 1;
+            } else if let Some(b) = space {
+                row.spans.truncate(b.spans);
+                *st = b.st;
+                flush(&mut row, b.from, b.at, st);
+                next = b.at + 1;
+            } else {
+                flush(&mut row, s, i, st);
+            }
+            rows.push(row);
+            row = Row::new(next, *st, theme::BG);
+            lead(&mut row, st);
+            space = None;
+            i = next;
+            s = next;
+            w = base;
+            continue;
+        }
+        st.escaped = false;
+        if c == ' ' && w > base {
+            space = Some(Break { at: i, spans: row.spans.len(), from: s, st: *st });
+        }
+        w += cw;
+        i += c.len_utf8();
+    }
+    flush(&mut row, s, end, st);
+    rows.push(row);
+}
+
+/// An inline mark at i: how many bytes to hide, and the state after them.
+fn mark(text: &str, i: usize, open: usize, end: usize, whole: bool, st: &State) -> Option<(usize, State)> {
+    let t = text.as_bytes();
+    let c = t[i];
+    if st.escaped || c != b'`' && c != b'*' && c != b'_' && c != b'\\' {
+        return None;
+    }
+    if i > open && t[i - 1] == c {
+        return None; // the rest of a mark that is shown as written
+    }
+    let mut next = *st;
+    let mut n = run(text, i, c);
+    if c == b'`' {
+        if st.code > 0 {
+            next.code = 0;
+            return if n == st.code { Some((n, next)) } else { None };
+        }
+        next.code = n;
+        return if !whole || closes(text, i + n, end, n) { Some((n, next)) } else { None };
+    }
+    if st.code > 0 {
+        return None;
+    }
+    if c == b'\\' {
+        next.escaped = true;
+        return if i + 1 < end && t[i + 1].is_ascii_punctuation() { Some((1, next)) } else { None };
+    }
+    let before = text[..i].chars().next_back().unwrap_or(' ');
+    let after = text[i + n..end].chars().next().unwrap_or(' ');
+    if n > 2 {
+        n = 2;
+    }
+    let on = if n == 2 { st.bold } else { st.italic };
+    let ok = if on {
+        !before.is_whitespace() && (c == b'*' || !after.is_alphanumeric())
+    } else {
+        // Snake_case names and sums such as 2 * 3 aren't emphasis.
+        !after.is_whitespace()
+            && (c == b'*' || !before.is_alphanumeric())
+            && (!whole || text[i + n..end].contains(&text[i..i + n]))
+    };
+    if !ok {
+        return None;
+    }
+    if n == 2 {
+        next.bold = !on;
+    } else {
+        next.italic = !on;
+    }
+    Some((n, next))
+}
+
+/// Whether a run of exactly n backticks follows before end.
+fn closes(text: &str, from: usize, end: usize, n: usize) -> bool {
+    let t = text.as_bytes();
+    let mut i = from;
+    while i < end {
+        if t[i] == b'`' {
+            let k = run(text, i, b'`');
+            if k == n {
+                return true;
+            }
+            i += k;
+        } else {
+            i += 1;
+        }
+    }
+    false
+}

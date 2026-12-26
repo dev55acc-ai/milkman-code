@@ -42,6 +42,7 @@ typedef struct {
 void rt_push(int kind, int id, int status, const void *data, size_t len);
 
 int64_t rt_now_ms(void);                               /* FFI */
+int64_t rt_clock_ms(void);                             /* FFI */
 int32_t rt_poll(int32_t timeout_ms);                   /* FFI */
 int32_t rt_event_next(RtEvent *out);                   /* FFI */
 size_t rt_event_take(uint8_t *out, size_t cap);        /* FFI */

@@ -8,9 +8,11 @@ pub struct Command {
     pub about: &'static str,
 }
 
-pub const COMMANDS: [Command; 10] = [
-    Command { name: "/models", about: "find a model, or switch to one by id" },
-    Command { name: "/sessions", about: "recent sessions in this folder" },
+pub const COMMANDS: [Command; 12] = [
+    Command { name: "/models", about: "choose a model, or switch to one by id" },
+    Command { name: "/sessions", about: "open an earlier session from this folder" },
+    Command { name: "/new", about: "start a fresh session" },
+    Command { name: "/diff", about: "what the last turn changed" },
     Command { name: "/credits", about: "what this session has used" },
     Command { name: "/connect", about: "reconnect, or see how to add a key" },
     Command { name: "/clear", about: "clear the screen" },
@@ -322,7 +324,7 @@ pub fn find(stem: &str, asking: bool) -> Vec<usize> {
     let mut out = Vec::new();
     let mut i = 0;
     while i < COMMANDS.len() {
-        if COMMANDS[i].name.starts_with(stem) && (asking || i < 7) {
+        if COMMANDS[i].name.starts_with(stem) && (asking || i < 9) {
             out.push(i);
         }
         i += 1;

@@ -1,6 +1,6 @@
 """End-to-end checks of the built binary in a real pseudo-terminal.
 
-usage: pty_smoke.py BINARY MILKMAN
+usage: pty_smoke.py BINARY MILKMAN [CHECK...]
 
 BINARY is milkman-rattle and MILKMAN is a released milkman that it starts as its
 server. Homes and folders are temporary, no key is used and nothing is billed."""
@@ -9,6 +9,7 @@ import base64
 import json
 import os
 import signal
+import subprocess
 import sys
 import tempfile
 import time
@@ -16,7 +17,11 @@ import traceback
 import urllib.request
 
 from mock_server import SID, Mock, provider
-from vt import Tui
+from vt import PLAIN, Tui
+
+GOLD, VIOLET, LILAC, GREEN, RED, DIM = 0xE8C872, 0xA884FF, 0xC9B3FF, 0x7FD88F, 0xFF6B6B, 0x8A8371
+CODE_BG, PILL, ADD_BG, DEL_BG, PICK = 0x12101A, 0x241D38, 0x0C2113, 0x2B1013, 0x35294F
+BOLD, ITALIC = frozenset({1}), frozenset({3})
 
 BIN, MILKMAN = (os.path.abspath(p) for p in sys.argv[1:3])
 CTRL_C = "\x03"
@@ -63,14 +68,16 @@ class Live:
         os.mkdir(self.work)
         config = {
             "model": "fake/echo",
+            "permissions": [{"action": "shell", "resource": "*", "effect": "ask"}],
             "providers": {
                 "fake": {
                     "package": "@opencode/ai/providers/openai-compatible",
                     "settings": {"baseURL": f"http://127.0.0.1:{self.llm.server_port}/v1", "apiKey": "none", "provider": "fake"},
-                    "models": {"echo": {"name": "Echo"}},
+                    "models": {"echo": {"name": "Echo"}, "other": {"name": "Other One"}},
                 }
             },
         }
+        subprocess.run(["git", "init", "-q", self.work], check=True)  # the server tracks changes with Git
         with open(f"{self.work}/opencode.json", "w") as f:
             json.dump(config, f)
         self.t = Tui([BIN], env(home, MILKMAN_BIN=MILKMAN), cwd=self.work)
@@ -389,8 +396,310 @@ def hostile():
         assert b"owned" not in t.raw and t.screen.clears == 1
 
 
+def one_clear(t):
+    assert t.raw.count(b"\x1b[2J") == 1 and t.screen.clears == 1, f"{t.screen.clears} clears"
+
+
+def model_picker():
+    """/models: list from the server, live filter, Enter switches and updates the header"""
+    with Attached() as (t, m):
+        t.send("/models\r")
+        t.wait("Models 501")
+        t.wait("Model X")  # opens on the model in use, the last of the list
+        fg, bg, attrs = t.screen.look("Model X")
+        assert bg == PICK and "● Model X" in t.screen.text() and "free" in t.screen.text()
+        t.send("MODEL 42")
+        t.wait("15 of 501")
+        assert "200.0k context  $3.00 in $15.00 out" in t.screen.text()
+        assert t.screen.look("Model 42")[1] == PICK and t.screen.look("Model 420")[1] != PICK
+        t.send("\x1b[B\x1b[B\x1b[A")
+        t.wait(lambda: t.screen.look("Model 142")[1] == PICK, 3, "the arrows")
+        t.send("\x1b[6~\x1b[6~")
+        t.wait(lambda: t.screen.look("Model 442")[1] == PICK, 3, "PgDn")
+        t.send("\x7f\x7f\x7f zz")
+        t.wait("Nothing matches.")
+        t.send("\x15m7 7")
+        t.wait("Model 77")
+        t.send("\x1b[5~\r")
+        t.wait("Now using mock/m7")
+        name = m.bodies[-1]["model"]["id"]
+        assert m.bodies[-1] == {"model": {"id": name, "providerID": "mock"}} and f"POST /api/session/{SID}/model" in m.log
+        assert f"mock/{name}" in t.screen.lines()[0] and "Esc close" not in t.screen.text()
+        t.send("/models model 49\r")  # a search opens the list already filtered
+        t.wait("of 501")
+        t.send("\x1b")
+        t.wait(lambda: "Esc close" not in t.screen.text(), 3, "Esc")
+        assert t.p.poll() is None and len(m.bodies) == 1
+        one_clear(t)
+
+
+def session_picker():
+    """/sessions: list, switch, full paged history with prompts, thinking, tools; /new starts fresh"""
+    with Attached() as (t, m):
+        m.sessions["ses_old"] = {"title": "Fix the 日本語 parser", "messages": []}
+        for i in range(410):  # three pages
+            m.add("user", "ses_old", text=f"old prompt {i}")
+        m.add("assistant", "ses_old", content=[
+            {"type": "reasoning", "text": "An old thought"},
+            {"type": "text", "text": "An **old** reply"},
+            {"type": "tool", "id": "call_1", "name": "edit", "state": {"status": "completed", "input": {"path": "a.c", "oldString": "x", "newString": "y"}, "content": []}},
+            {"type": "tool", "id": "call_2", "name": "read", "state": {"status": "error", "input": {"path": "b.c"}, "error": {"message": "no such file"}}},
+        ])
+        m.add("idle", "ses_old", outcome="interrupted")
+        t.send("hello from the first\r")
+        t.wait("done.")
+        t.send("/sessions\r")
+        t.wait("Fix the 日本語 parser")
+        assert "2h ago" in t.screen.text() and "● First session" in t.screen.text(), t.screen.text()
+        t.send("parser\r")
+        t.wait("Stopped.")
+        text = t.screen.text()
+        assert "ses_old" in t.screen.lines()[0]
+        assert text.count("> old prompt 409") == 1, text
+        assert "│ An old thought" in text and "● An old reply" in text and "✓ edit  a.c  +1 -1" in text and "✗ read  b.c" in text
+        assert "hello from the first" not in text and "5 in  6 out  $0.5000" in text
+        assert sum("ses_old/message" in v for v in m.log) == 3, m.log
+        t.send("\x1b[5~" * 60)
+        t.wait("> old prompt 0")
+        assert t.screen.lines()[2:6] == [" > old prompt 0", "", " > old prompt 1", ""], t.screen.text()
+        m.event("session.text.delta", assistantMessageID="x", ordinal=0, delta="for the other session")
+        t.send("/new\r")
+        t.wait("ses_new1")
+        t.wait("Ask for anything")
+        assert m.creates[-1]["model"] == {"id": "vendor/model-x", "providerID": "mock"}, m.creates
+        assert "old prompt" not in t.screen.text() and "for the other" not in t.screen.text()
+        t.send("/sessions\r")
+        t.wait("2h ago")
+        t.send("First\r")
+        t.wait("> hello from the first")
+        one_clear(t)
+
+
+def markdown():
+    """Markdown: headings, bold, italic, code, lists, fences, streamed in pieces and wrapped"""
+    with Attached() as (t, m):
+        t.send("markdown\r")
+        t.wait("Unclosed **mark")
+        t.wait(lambda: t.screen.lines()[-1].startswith(" ready"), 3, "the end")
+        s = t.screen
+        text = s.text()
+        assert s.look("Big plan") == (GOLD, 0, BOLD) and s.look("Steps") == (GOLD, 0, BOLD) and s.look("End") == (VIOLET, 0, BOLD)
+        assert s.look("bold words")[2] == BOLD and s.look("slanted ones")[2] == ITALIC
+        assert s.look("inline_code()") == (LILAC, PILL, PLAIN[2])
+        assert "Some bold words and slanted ones with inline_code(), but 2 * 3 * 4 and snake_case_name stay." in text
+        y, x = s.find("• first point")
+        assert s.lines()[y + 1].startswith(" " * (x + 2)) and s.lines()[y + 1][x + 2] != " ", "a hanging indent"
+        assert "1. numbered" in text and "#" not in text and "`" not in text
+        y, x = s.find("╭─ rust ─")
+        assert s.look("fn main() { **not bold** }")[1] == CODE_BG and s.lines()[y + 1][x] == "│" and s.lines()[y + 2][x] == "╰"
+        assert s.styles[y + 1][s.cols - 2][1] == CODE_BG, "the panel is as wide as the text"
+        assert "Unclosed **mark and naïve 日本語 text." in text
+        for cols in (30, 12, 5, 100):  # the narrow ones only have to survive
+            t.resize(cols, 30)
+            t.pump(0.15)
+            assert t.p.poll() is None, cols
+        assert t.screen.text() == text, "resizing back must give the same screen"
+
+
+def diffs():
+    """/diff shows files, hunks, green + and red - lines; edit, write and shell cards; Ctrl-O"""
+    with Attached() as (t, m):
+        t.send("/diff\r")
+        t.wait("No changes are recorded")
+        patch = "diff --git a/src/a.rs b/src/a.rs\nindex 1..2 100644\n--- a/src/a.rs\n+++ b/src/a.rs\n@@ -1,3 +1,3 @@ fn a\n same line\n--- old text\n+new text\n"
+        m.diffs = [
+            {"file": "src/a.rs", "patch": patch, "additions": 1, "deletions": 1, "status": "modified"},
+            {"file": "gone.txt", "patch": "--- a/gone.txt\n+++ /dev/null\n@@ -1 +0,0 @@\n-bye\n", "additions": 0, "deletions": 1, "status": "deleted"},
+        ]
+        t.send("/diff\r")
+        t.wait("The last turn changed 2 files: +1 -2")
+        s = t.screen
+        assert "± src/a.rs  +1 -1  modified" in s.text() and "± gone.txt  +0 -1  deleted" in s.text()
+        assert s.look("+new text") == (GREEN, ADD_BG, PLAIN[2]) and s.look("--- old text") == (RED, DEL_BG, PLAIN[2])
+        assert s.look("@@ -1,3 +1,3 @@ fn a")[0] == VIOLET and s.look(" same line")[0] == DIM
+        assert "index 1..2" not in s.text() and "+++ b/" not in s.text()
+        t.send("/clear\redit\r")
+        t.wait("✗ shell  make")  # it exited with 2
+        assert "✓ edit  src/main.rs  +2 -1" in s.text() and "✓ write  big.txt  +40 -0" in s.text()
+        assert s.look("-    old();") == (RED, DEL_BG, PLAIN[2]) and s.look("+    more();") == (GREEN, ADD_BG, PLAIN[2])
+        assert "… 30 more lines  Ctrl-O shows all" in s.text() and "Exit code: 2" in s.text() and "line 25" not in s.text()
+        t.send("\x0f")
+        t.wait("+line 39")
+        t.send("\x0f")
+        t.wait("… 30 more lines")
+        one_clear(t)
+
+
+def hotkeys():
+    """permission card: 1, 2 and 3 (and a, A, d) answer it; a draft is never taken for an answer"""
+    with Attached() as (t, m):
+        want = [("1", "once"), ("2", "always"), ("3", "reject"), ("a", "once"), ("A", "always"), ("d", "reject")]
+        for i, (key, decision) in enumerate(want):
+            m.event("permission.asked", id=f"per_{i}", sessionID=SID, action="shell", resources=[f"rm {i}", "ls"], save=["rm *"])
+            t.wait(f"MilkMan wants to use shell: rm {i}")
+            assert t.screen.look(f"MilkMan wants to use shell: rm {i}")[1] == GOLD
+            assert "[1/a] Allow once   [2/A] Always allow   [3/d] Reject" in t.screen.text() and "Always covers: rm *" in t.screen.text()
+            t.pump(0.4)
+            t.send(key)
+            t.wait(lambda: m.bodies and m.log[-1].endswith(f"/permission/per_{i}/reply"), 3, "the reply")
+            assert m.bodies[-1] == {"decision": decision}, (key, m.bodies)
+            t.wait(lambda: "[1/a]" not in t.screen.text(), 3, "the card to go")
+        sent = len(m.bodies)
+        t.send("draf")
+        m.event("permission.asked", id="per_x", sessionID=SID, action="edit", resources=["a.txt"])
+        t.wait("wants to use edit: a.txt")
+        t.pump(0.4)
+        t.send("t 1ad")
+        t.wait("> draft 1ad")
+        assert len(m.bodies) == sent, "typing answered the question"
+        t.send("\x15")
+        t.pump(0.1)
+        m.event("permission.replied", sessionID=SID, requestID="per_x", reply="once")  # answered elsewhere
+        t.wait(lambda: "[1/a]" not in t.screen.text(), 3, "the card to go")
+        one_clear(t)
+
+
+def forms():
+    """question forms: choices, conditions, multi-select, numbers, skipping, and dismissing"""
+    with Attached() as (t, m):
+        t.send("question\r")
+        t.wait("Questions: Color")
+        assert "> 1. Red  warm" in t.screen.text() and "3. Something else" in t.screen.text()
+        t.send("2")
+        t.wait("Questions: Why")
+        t.send("it's \"nice\"\r")
+        t.wait("Questions: Sizes")
+        t.send(" \x1b[B\x1b[B \r")
+        t.wait("Questions: How many")
+        t.send("4.5\r")
+        t.wait("whole number")
+        t.send("\x15-12\r")
+        t.wait("Questions: Sure")
+        t.send("2")
+        t.wait("Your answers")
+        assert m.bodies[-1] == {"answer": {"q0": "blue", "why": 'it\'s "nice"', "sizes": ["S", "L"], "count": -12, "sure": False}}, m.bodies
+        t.wait(lambda: "Sending" not in t.screen.text(), 3, "the card to go")
+        t.wait(lambda: t.screen.lines()[-1].startswith(" ready"), 3, "the end")
+        t.send("question\r")
+        t.wait("Questions: Color")
+        t.send("\x1b")
+        t.wait("Dismissed: Questions")
+        t.wait(lambda: f"DELETE /api/session/{SID}/form/frm_1" in m.log, 3, "the cancel")
+        m.reply.set()
+        one_clear(t)
+
+
+def resync():
+    """a dropped stream shows RECONNECTING, backs off, and fills in what was missed, once"""
+    with Attached() as (t, m):
+        t.send("/help\rfail\r")
+        t.wait('quota "used" up')
+        t.send("cut off\r")
+        t.wait("It starts here")
+        t.wait("RECONNECTING")
+        start, tried = time.time(), []
+        while len(tried) < 4:
+            t.pump(0.01)
+            n = m.log.count("GET /api/event") - 1
+            tried += [time.time() - start] * (n - len(tried))
+            assert time.time() - start < 8, tried
+        gaps = [b - a for a, b in zip(tried, tried[1:])]
+        assert all(abs(g - w) < 0.2 for g, w in zip(gaps, (0.5, 1, 2))), gaps
+        assert "working" in t.screen.lines()[-1]
+        m.asks = [{"id": "per_late", "sessionID": SID, "action": "shell", "resources": ["late"]}]
+        m.down = False
+        t.wait("● LIVE", 5)
+        t.wait("A missed second reply.")
+        t.wait("wants to use shell: late")  # asked while the stream was down
+        t.pump(0.4)
+        t.send("1")
+        t.wait(lambda: t.screen.lines()[-1].startswith(" ready"), 3, "the turn to be over")
+        once = ["It starts here and ends there.", "It starts here", "A missed second reply.", "✓ shell  date", "missed output", "> cut off", "> fail", 'quota "used" up', "  /help  "]
+        shown = t.screen.text()
+        assert [shown.count(v) for v in once[:-1]] == [1] * (len(once) - 1), shown
+        m.asks = []
+        m.drop()  # a second round with nothing new changes nothing
+        t.wait(lambda: m.log.count("GET /api/session/active") == 2, 5, "the second resync")
+        t.pump(0.1)
+        assert t.screen.text() == shown
+        assert m.log.count("POST /api/session") == 1
+        one_clear(t)
+        return "retries after " + ", ".join(f"{g:.2f}" for g in gaps) + " s"
+
+
+def small_windows():
+    """pickers, permission cards and question forms survive every size, and stay usable at 40x12"""
+    with Attached() as (t, m):
+        t.send("markdown\r")
+        t.wait("Unclosed **mark")
+        steps = (
+            (lambda: t.send("/models\r"), "Esc close", lambda: t.send("\x1b")),
+            (lambda: m.event("permission.asked", id="per_1", sessionID=SID, action="shell", resources=["word " * 60, "ls"]), "MilkMan wants", lambda: t.send("\x153")),
+            (lambda: t.send("question\r"), "Esc dismisses", lambda: t.send("\x1b")),
+        )
+        for start, mark, finish in steps:
+            t.resize(100, 30)
+            t.pump(0.1)
+            start()
+            t.wait(mark)
+            for cols, rows in ((1, 1), (2, 5), (7, 4), (20, 6), (13, 9), (300, 5), (24, 80), (40, 12)):
+                t.resize(cols, rows)
+                t.pump(0.06)
+                t.send("\x1b[B\x1b[A")
+                t.pump(0.03)
+                assert t.p.poll() is None, f"died at {cols}x{rows} with {mark}"
+            t.wait(mark, 3)
+            if mark == "MilkMan wants":
+                t.wait("Clear your draft, then 1, 2 or 3")  # the arrows recalled a prompt
+            t.pump(0.4)
+            finish()
+            t.wait(lambda: mark not in t.screen.text(), 3, "it to close")
+        assert {"decision": "reject"} in m.bodies
+
+
+def live_work():
+    """real milkman serve: write, edit, permission, question, /diff, /models, /new, /sessions with history"""
+    with Live() as l:
+        t = l.t
+        t.send("use tools\r")
+        t.wait("wants to use shell: echo from the shell", 40)
+        t.pump(0.4)
+        t.send("1")
+        t.wait("Which one?", 20)
+        t.send("\x1b[B\r")
+        t.wait("The real engine streamed this.", 20)
+        t.wait("ready", 20)
+        shown = t.screen.text()
+        for want in ("✓ write  a.txt  +2 -0", "✓ edit  a.txt  +2 -1", "✓ shell  echo from the shell", "│ from the shell", "Pick: Right"):
+            assert want in shown, f"{want!r} isn't in\n{shown}"
+        sid = next(w for w in t.screen.lines()[0].split() if w.startswith("ses_"))
+        t.send("/clear\r/diff\r")
+        t.wait("± a.txt  +3 -0  added")
+        assert t.screen.look("+one") == (GREEN, ADD_BG, PLAIN[2])
+        t.send("/models\r")
+        t.wait("Esc close")
+        t.send("other one")
+        t.wait("1 of")
+        t.send("\r")
+        t.wait("Now using fake/other.")
+        assert "fake/other" in t.screen.lines()[0]
+        t.send("/new\r")
+        t.wait(lambda: "ses_" in t.screen.lines()[0] and sid not in t.screen.lines()[0], 10, "a new session")
+        assert "fake/other" in t.screen.lines()[0]
+        t.send("/sessions\r")
+        t.wait(sid[:16])
+        t.send(sid + "\r")
+        t.wait("> use tools")
+        shown = t.screen.text()
+        for want in ("> use tools", "✓ write  a.txt  +2 -0", "✓ edit  a.txt  +2 -1", "✓ shell  echo from the shell", "✓ question"):
+            assert shown.count(want) == 1, f"{want!r} isn't in\n{shown}"
+        one_clear(t)
+
+
 for test in (live, live_reply, no_clears, editing, resizing, streaming, flood, scrolling, stopping,
-             permissions, failures, hostile, server_dies, no_orphans):
-    check(test)
+             permissions, failures, hostile, server_dies, no_orphans, model_picker, session_picker,
+             markdown, diffs, hotkeys, forms, resync, small_windows, live_work):
+    if len(sys.argv) < 4 or test.__name__ in sys.argv[3:]:
+        check(test)
 print(f"{sum(results)} of {len(results)} terminal checks passed")
 sys.exit(not all(results))

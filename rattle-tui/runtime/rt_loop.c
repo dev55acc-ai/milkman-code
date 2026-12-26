@@ -82,6 +82,12 @@ int64_t rt_now_ms(void) {
     return (int64_t)t.tv_sec * 1000 + t.tv_nsec / 1000000;
 }
 
+int64_t rt_clock_ms(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_REALTIME, &t);
+    return (int64_t)t.tv_sec * 1000 + t.tv_nsec / 1000000;
+}
+
 static void read_input(void) {
     static uint8_t b[65536];
     ssize_t n = read(STDIN_FILENO, b, sizeof b);

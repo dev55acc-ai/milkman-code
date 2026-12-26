@@ -10,6 +10,7 @@
 #include <string.h>
 
 #define MAX_DEPTH 256
+#define SEEN 6
 
 enum { T_NULL, T_BOOL, T_NUM, T_STR, T_ARR, T_OBJ };
 
@@ -25,6 +26,12 @@ typedef struct {
     size_t len, at;
     Node *nodes;
     int count, cap;
+    /* Where the last lookup stood in an array at each depth, so reading one in
+     * order doesn't start over for every element. */
+    struct {
+        int array, kid;
+        size_t index;
+    } seen[SEEN];
 } Doc;
 
 static void skip_ws(Doc *d) {
@@ -258,8 +265,8 @@ static size_t unescape(const char *s, size_t n, uint8_t *out, size_t cap) {
 
 static const Node *find(int64_t doc, const uint8_t *path, size_t plen) {
     if (!doc) return NULL;
-    const Doc *d = (const Doc *)(intptr_t)doc;
-    int at = 0;
+    Doc *d = (Doc *)(intptr_t)doc;
+    int at = 0, depth = 0;
     size_t i = 0;
     while (i < plen) {
         size_t j = i;
@@ -272,7 +279,18 @@ static const Node *find(int64_t doc, const uint8_t *path, size_t plen) {
                 if (path[k] < '0' || path[k] > '9') return NULL;
                 want = want * 10 + (size_t)(path[k] - '0');
             }
-            while (kid >= 0 && want--) kid = d->nodes[kid].next;
+            size_t k = 0;
+            int hint = depth < SEEN && d->seen[depth].kid > 0 && d->seen[depth].array == at;
+            if (hint && d->seen[depth].index <= want) {
+                kid = d->seen[depth].kid;
+                k = d->seen[depth].index;
+            }
+            for (; kid >= 0 && k < want; k++) kid = d->nodes[kid].next;
+            if (kid >= 0 && depth < SEEN) {
+                d->seen[depth].array = at;
+                d->seen[depth].kid = kid;
+                d->seen[depth].index = want;
+            }
         } else if (n->type == T_OBJ) {
             while (kid >= 0) {
                 const Node *m = &d->nodes[kid];
@@ -285,6 +303,7 @@ static const Node *find(int64_t doc, const uint8_t *path, size_t plen) {
         }
         if (kid < 0) return NULL;
         at = kid;
+        depth++;
         i = j + 1;
     }
     return &d->nodes[at];

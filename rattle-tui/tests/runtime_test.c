@@ -103,6 +103,25 @@ int main(void) {
     int64_t v = 0;
     CHECK(rt_json_num(d, (const uint8_t *)"data.cost", 9, 1000000, &v) && v == 60134);
     CHECK(rt_json_num(d, (const uint8_t *)"data.n", 6, 1, &v) && v == -12);
+    /* Array lookups remember their place; any order must still give the right one. */
+    CHECK(str_is(d, "data.list.0.id", "zero"));
+    CHECK(str_is(d, "data.list.1.id", "one"));
+    CHECK(str_is(d, "data.list.0.id", "zero"));
+    rt_json_free(d);
+    d = J("{\"a\":[[1,2,3],[4,5,6],[7,8,9]],\"b\":[\"x\",\"y\",\"z\"]}");
+    const int order[] = {0, 1, 2, 2, 0, 1, 1, 0, 2};
+    for (int i = 0; i < 9; i++)
+        for (int k = 0; k < 9; k++) {
+            char path[16];
+            int n = snprintf(path, sizeof path, "a.%d.%d", order[i], order[k]);
+            CHECK(rt_json_num(d, (const uint8_t *)path, (size_t)n, 1, &v) && v == order[i] * 3 + order[k] + 1);
+            n = snprintf(path, sizeof path, "b.%d", order[k]);
+            char want[2] = {(char)('x' + order[k]), 0};
+            CHECK(str_is(d, path, want));
+        }
+    CHECK(rt_json_str(d, (const uint8_t *)"b.3", 3, NULL, 0) == -1);
+    CHECK(str_is(d, "b.2", "z"));
+    CHECK(rt_clock_ms() > 1700000000000);
     rt_json_free(d);
     const char *bad[] = {"", "{", "{\"a\":1,}", "[1 2]", "\"\\x\"", "\"\\u12g4\"", "01", "tru", "{} {}", "\"a\nb\"", "{\"a\" 1}", "-"};
     for (size_t i = 0; i < sizeof bad / sizeof *bad; i++) CHECK(J(bad[i]) == 0);

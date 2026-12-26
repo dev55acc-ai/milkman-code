@@ -11,6 +11,7 @@ struct RawEvent {
 
 unsafe extern "C" {
     fn rt_now_ms() -> i64;
+    fn rt_clock_ms() -> i64;
     fn rt_poll(timeout_ms: i32) -> i32;
     fn rt_event_next(out: *mut RawEvent) -> i32;
     fn rt_event_take(out: *mut u8, cap: usize) -> usize;
@@ -60,6 +61,11 @@ impl Event {
 
 pub fn now_ms() -> i64 {
     unsafe { rt_now_ms() }
+}
+
+/// Time of day in milliseconds since 1970, as in the server's timestamps.
+pub fn clock_ms() -> i64 {
+    unsafe { rt_clock_ms() }
 }
 
 pub fn poll(timeout_ms: i32) {

@@ -1,23 +1,29 @@
 //! Application state and the event loop. Every network result arrives as an
 //! event, so typing and scrolling never wait for the server.
 
+use crate::ask;
+use crate::ask::{Ask, Form};
 use crate::ffi;
 use crate::ffi::{Event, Json};
 use crate::input;
 use crate::input::Composer;
 use crate::keys::{Decoder, Key};
 use crate::layout;
+use crate::modal;
+use crate::modal::{Modal, Pick};
 use crate::protocol;
 use crate::protocol::{Call, Update};
-use crate::viewport::{Kind, Viewport};
+use crate::viewport::{Entry, Kind, Viewport};
 
 const FRAME_MS: i64 = 33;
 const ESC_MS: i64 = 40;
 const PASTE_MS: i64 = 1000;
+const ARM_MS: i64 = 350; // so a key meant for the prompt can't answer a new question
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum Conn {
     Connecting,
+    Reconnecting,
     Live,
     Offline,
 }
@@ -25,11 +31,6 @@ pub enum Conn {
 pub struct Options {
     pub server: Option<String>, // attach here instead of starting a server
     pub password: String,
-}
-
-pub struct Ask {
-    id: String,
-    session: String,
 }
 
 pub struct App {
@@ -47,6 +48,14 @@ pub struct App {
     pub tokens_in: i64,
     pub tokens_out: i64,
     pub asks: Vec<Ask>,
+    pub forms: Vec<Form>,
+    pub modal: Option<Modal>,
+    armed_at: i64,   // when the keys of the current question start to work
+    next_ask: bool, // it followed another one
+    folder: String,
+    load: i64, // number of the latest session load
+    pages: Vec<Entry>, // history that has arrived so far
+    resync: bool, // the load only fills gaps
     options: Options,
     version: String,
     keys: Decoder,
@@ -79,6 +88,14 @@ pub fn run(options: Options) -> bool {
         tokens_in: 0,
         tokens_out: 0,
         asks: Vec::new(),
+        forms: Vec::new(),
+        modal: None,
+        armed_at: 0,
+        next_ask: false,
+        folder: String::new(),
+        load: 0,
+        pages: Vec::new(),
+        resync: false,
         options,
         version: String::new(),
         keys: Decoder::new(),
@@ -105,7 +122,7 @@ impl App {
         let mut typed = 0;
         while !self.quit {
             let now = ffi::now_ms();
-            let moving = self.busy || self.view.is_empty() || self.conn == Conn::Connecting;
+            let moving = self.busy || self.view.is_empty() || self.conn == Conn::Connecting || self.conn == Conn::Reconnecting;
             let mut wait = 60_000;
             if moving || self.dirty {
                 wait = drawn + FRAME_MS - now;
@@ -187,7 +204,9 @@ impl App {
     }
 
     fn open_stream(&mut self) {
-        self.conn = Conn::Connecting;
+        if self.conn != Conn::Reconnecting {
+            self.conn = Conn::Connecting;
+        }
         self.stream = protocol::events();
         if self.stream < 0 {
             let status = self.stream;
@@ -200,18 +219,17 @@ impl App {
         if self.conn == Conn::Offline {
             return;
         }
-        if self.busy {
-            self.settle();
-            self.notice("The connection dropped mid-reply, so part of it may be missing here.");
-        }
+        // Whatever still waits for an answer is asked for again after reconnecting.
         self.asks.clear();
+        self.forms.clear();
         if status == 401 {
+            self.settle();
             self.conn = Conn::Offline;
             self.error("The server rejected the password.");
             return;
         }
-        self.conn = Conn::Connecting;
-        let wait = 250 << least(self.retries, 5);
+        self.conn = if self.session.is_empty() { Conn::Connecting } else { Conn::Reconnecting };
+        let wait = 250 << least(self.retries, 3);
         self.retries += 1;
         if self.retries == 5 {
             self.error("Can't reach the server. Still trying.");
@@ -225,6 +243,7 @@ impl App {
         self.retry_at = 0;
         self.settle();
         self.asks.clear();
+        self.forms.clear();
         self.error(&format!("{}\nType /connect to start it again.", why.trim()));
     }
 
@@ -234,6 +253,77 @@ impl App {
             self.calls.push((id, call));
         } else {
             self.on_reply(call, id, &[]);
+        }
+    }
+
+    // ---- sessions ----
+
+    /// Show another session, or an empty screen when id is "" and one is on its way.
+    fn switch(&mut self, id: &str) {
+        self.session = id.to_string();
+        self.load += 1; // replies about the old session no longer count
+        self.view.clear();
+        self.asks.clear();
+        self.forms.clear();
+        self.children.clear();
+        self.busy = false;
+        self.stopping = false;
+        self.cost = 0;
+        self.tokens_in = 0;
+        self.tokens_out = 0;
+    }
+
+    /// Load the current session from the server: its messages, whether it is
+    /// running, and what waits for an answer. After a reconnect this fills in
+    /// whatever was missed.
+    fn sync(&mut self, resync: bool) {
+        self.load += 1;
+        self.resync = resync;
+        self.pages.clear();
+        let session = self.session.clone();
+        self.call(protocol::session(&session), Call::Session(self.load));
+        self.call(protocol::messages(&session, ""), Call::History(self.load));
+        self.call(protocol::children(&session), Call::Children(self.load));
+    }
+
+    fn on_history(&mut self, j: &Json, load: i64) {
+        let mut page = protocol::history(j);
+        // A resync can stop at messages that are already on screen.
+        let known = self.resync && page.iter().any(|e| self.view.has(&e.key));
+        let full = j.count("data") >= protocol::PAGE;
+        let cursor = j.text("cursor.next");
+        page.append(&mut self.pages);
+        self.pages = page;
+        if full && !known && !cursor.is_empty() {
+            let session = self.session.clone();
+            self.call(protocol::messages(&session, &cursor), Call::History(load));
+            return;
+        }
+        let pages = std::mem::take(&mut self.pages);
+        if pages.is_empty() && !self.resync {
+            self.notice("This session has no messages yet.");
+        }
+        self.view.merge(pages);
+        self.call(protocol::active_sessions(), Call::Active(load));
+    }
+
+    fn add_ask(&mut self, ask: Ask) {
+        let ours = ask.session == self.session || self.children.contains(&ask.session);
+        if !ours || self.asks.iter().any(|a| a.id == ask.id) {
+            return;
+        }
+        if self.asks.is_empty() {
+            self.armed_at = ffi::now_ms() + ARM_MS;
+            self.next_ask = false;
+        }
+        self.asks.push(ask);
+    }
+
+    fn add_form(&mut self, form: Form) {
+        // Forms of MCP servers belong to no session.
+        let ours = form.session == self.session || form.session == "global" || self.children.contains(&form.session);
+        if ours && !self.forms.iter().any(|f| f.id == form.id) {
+            self.forms.push(form);
         }
     }
 
@@ -303,13 +393,19 @@ impl App {
                 self.conn = Conn::Live;
                 self.retries = 0;
                 if self.session.is_empty() {
-                    self.call(protocol::create_session(), Call::Create);
+                    let model = self.model.clone();
+                    self.call(protocol::create_session(&model), Call::Create);
+                } else {
+                    self.sync(true);
                 }
                 return;
             }
             Update::ModelsChanged => {
                 if self.model.is_empty() {
                     self.call(protocol::default_model(), Call::DefaultModel);
+                }
+                if let Some(Pick::Models) = self.modal.as_ref().map(|m| m.pick) {
+                    self.call(protocol::models(), Call::Models(String::new()));
                 }
                 return;
             }
@@ -319,18 +415,20 @@ impl App {
                 }
                 return;
             }
-            Update::Asked { id, action, what } => {
-                if own || self.children.contains(&msg.session) {
-                    self.notice(&format!(
-                        "MilkMan wants to use {}: {}\n/allow once, /always, or /deny",
-                        action, what
-                    ));
-                    self.asks.push(Ask { id, session: msg.session });
-                }
+            Update::Asked(ask) => {
+                self.add_ask(ask);
                 return;
             }
             Update::Answered { id } => {
                 self.asks.retain(|a| a.id != id);
+                return;
+            }
+            Update::FormAsked(form) => {
+                self.add_form(form);
+                return;
+            }
+            Update::FormClosed { id } => {
+                self.forms.retain(|f| f.id != id);
                 return;
             }
             other => {
@@ -347,11 +445,11 @@ impl App {
             Update::Succeeded => self.settle(),
             Update::Failed(why) => {
                 self.settle();
-                self.error(if why.is_empty() { "The reply failed." } else { &why });
+                self.error(&protocol::failed(&why));
             }
             Update::Interrupted => {
                 self.settle();
-                self.notice("Stopped.");
+                self.notice(protocol::STOPPED);
             }
             Update::Retry(why) => self.notice(&format!("{} Trying again.", why)),
             Update::Step { model } => {
@@ -367,15 +465,8 @@ impl App {
                     self.view.replace(Kind::Thinking, &key, &text);
                 }
             }
-            Update::ToolNamed { key, name } => self.view.replace(Kind::Tool, &key, &name),
-            Update::ToolCalled { key, name, input } => {
-                // The name usually came earlier, with the start of the input.
-                let known = self.view.text_of(&key);
-                let name = if name.is_empty() { known } else { name };
-                self.view.replace(Kind::Tool, &key, &format!("{}  {}", name, input));
-            }
-            Update::ToolDone { key, output } => self.tool_result(&key, true, &output),
-            Update::ToolFailed { key, error } => self.tool_result(&key, false, &error),
+            Update::Tool { key, card } => self.view.tool(&key, card),
+            Update::ToolDone { key, ok, output } => self.view.tool_done(&key, ok, &output),
             Update::Usage { cost, input, output } => {
                 self.cost = cost;
                 self.tokens_in = input;
@@ -383,33 +474,6 @@ impl App {
             }
             _ => {}
         }
-    }
-
-    /// Show the first lines of a tool's output under its call.
-    fn tool_result(&mut self, key: &str, ok: bool, output: &str) {
-        const SHOWN: usize = 5;
-        let mut text = self.view.text_of(key);
-        let mut n = 0;
-        for line in output.trim_end().lines() {
-            if n < SHOWN {
-                text.push('\n');
-                let mut k = 0;
-                for c in line.chars() {
-                    if k == 400 {
-                        text.push('…');
-                        break;
-                    }
-                    text.push(c);
-                    k += 1;
-                }
-            }
-            n += 1;
-        }
-        if n > SHOWN {
-            text.push_str(&format!("\n… {} more lines", n - SHOWN));
-        }
-        self.view.replace(Kind::Tool, key, &text);
-        self.view.finish(key, ok);
     }
 
     fn on_reply(&mut self, call: Call, status: i32, body: &[u8]) {
@@ -429,7 +493,11 @@ impl App {
                     return;
                 }
                 self.session = id;
-                self.model = protocol::model_of(&j, "data.model");
+                self.folder = j.text("data.location.directory");
+                let model = protocol::model_of(&j, "data.model");
+                if !model.is_empty() {
+                    self.model = model;
+                }
                 if self.model.is_empty() {
                     self.call(protocol::default_model(), Call::DefaultModel);
                 }
@@ -439,7 +507,9 @@ impl App {
                 }
             }
             Call::Prompt(text) => {
-                if !ok {
+                if ok {
+                    self.view.name_prompt(&text, &Json::parse(body).text("data.id"));
+                } else {
                     self.settle();
                     self.error(&format!("Not sent: {}.", why));
                     if self.input.text.is_empty() {
@@ -462,89 +532,268 @@ impl App {
                 if ok {
                     self.show_models(&Json::parse(body), &want);
                 } else {
+                    self.close_modal(Pick::Models);
                     self.error(&format!("Couldn't list models: {}.", why));
                 }
             }
-            Call::SetModel(name) => {
+            Call::SetModel { name, before } => {
                 if ok {
                     self.notice(&format!("Now using {}.", name));
-                    self.model = name;
                 } else {
+                    if self.model == name {
+                        self.model = before;
+                    }
                     self.error(&format!("Couldn't switch to {}: {}.", name, why));
                 }
             }
             Call::Sessions => {
-                if ok {
-                    self.show_sessions(&Json::parse(body));
-                } else {
+                if !ok {
+                    self.close_modal(Pick::Sessions);
                     self.error(&format!("Couldn't list sessions: {}.", why));
+                } else if let Some(m) = &mut self.modal {
+                    if m.pick == Pick::Sessions {
+                        let items = protocol::session_items(&Json::parse(body), &self.session, ffi::clock_ms());
+                        m.fill(items, "No sessions in this folder yet.");
+                    }
                 }
             }
-            Call::Reply => {
+            Call::Answer(ask) => {
+                // After 404 or 409 it was answered elsewhere, so it isn't waiting.
                 if !ok {
                     self.error(&format!("Your answer didn't reach the tool: {}.", why));
+                    if status != 404 && status != 409 {
+                        self.add_ask(ask);
+                    }
+                }
+            }
+            Call::FormAnswer(id) => {
+                if let Some(i) = self.forms.iter().position(|f| f.id == id) {
+                    if ok {
+                        let text = self.forms[i].summary();
+                        self.forms.remove(i);
+                        self.notice(&text);
+                    } else if status == 404 || status == 409 {
+                        self.forms.remove(i);
+                        self.error(&format!("Your answer came too late: {}.", why));
+                    } else {
+                        self.forms[i].refused(&why);
+                    }
+                }
+            }
+            Call::FormCancel => {
+                if !ok && status != 404 && status != 409 {
+                    self.error(&format!("Couldn't dismiss the question: {}.", why));
+                }
+            }
+            Call::Diff(session) => {
+                if session != self.session {
+                    return;
+                }
+                if !ok {
+                    self.error(&format!("Couldn't get the changes: {}.", why));
+                    return;
+                }
+                let cards = protocol::diffs(&Json::parse(body));
+                if cards.is_empty() {
+                    self.notice("No changes are recorded for the last turn. Tracking them needs a Git folder.");
+                    return;
+                }
+                let mut plus = 0;
+                let mut minus = 0;
+                for c in cards.iter() {
+                    plus += c.plus;
+                    minus += c.minus;
+                }
+                let files = if cards.len() == 1 { "1 file" } else { "files" };
+                let count = if cards.len() == 1 { String::new() } else { format!("{} ", cards.len()) };
+                self.notice(&format!("The last turn changed {}{}: +{} -{}", count, files, plus, minus));
+                for c in cards {
+                    self.view.push_card(Kind::Diff, c);
+                }
+            }
+            Call::Session(load) => {
+                if ok && load == self.load {
+                    let j = Json::parse(body);
+                    let model = protocol::model_of(&j, "data.model");
+                    if !model.is_empty() {
+                        self.model = model;
+                    }
+                    let used = protocol::usage(&j);
+                    self.cost = used.cost;
+                    self.tokens_in = used.input;
+                    self.tokens_out = used.output;
+                }
+            }
+            Call::History(load) => {
+                if load != self.load {
+                    return;
+                }
+                if ok {
+                    self.on_history(&Json::parse(body), load);
+                } else {
+                    self.error(&format!("Couldn't load this session's messages: {}.", why));
+                }
+            }
+            Call::Active(load) => {
+                if ok && load == self.load {
+                    if protocol::active(&Json::parse(body), &self.session) {
+                        self.work(ffi::now_ms());
+                    } else {
+                        self.settle();
+                    }
+                }
+            }
+            Call::Children(load) => {
+                if load != self.load {
+                    return;
+                }
+                if ok {
+                    for id in protocol::running(&Json::parse(body)) {
+                        if !self.children.contains(&id) {
+                            self.children.push(id);
+                        }
+                    }
+                }
+                self.call(protocol::pending_asks(), Call::Asks(load));
+                self.call(protocol::pending_forms(), Call::Forms(load));
+            }
+            Call::Asks(load) => {
+                if ok && load == self.load {
+                    for ask in protocol::asks(&Json::parse(body)) {
+                        self.add_ask(ask);
+                    }
+                }
+            }
+            Call::Forms(load) => {
+                if ok && load == self.load {
+                    for form in protocol::forms(&Json::parse(body)) {
+                        self.add_form(form);
+                    }
                 }
             }
         }
     }
 
-    /// List models that match, or switch when want is exactly one model's id.
+    // ---- pickers ----
+
+    fn close_modal(&mut self, pick: Pick) {
+        if let Some(m) = &self.modal {
+            if m.pick == pick {
+                self.modal = None;
+            }
+        }
+    }
+
+    /// Fill the picker, or switch at once when want is exactly one model's id.
     fn show_models(&mut self, j: &Json, want: &str) {
-        const SHOWN: usize = 20;
-        let total = j.count("data");
-        let needle = want.to_lowercase();
-        let mut out = String::new();
-        let mut n = 0;
-        let mut i = 0;
-        while i < total {
-            let at = format!("data.{}", i);
-            let full = protocol::model_of(j, &at);
-            if !want.is_empty() && full == want {
-                let provider = j.text(&format!("{}.providerID", at));
-                let id = j.text(&format!("{}.id", at));
-                let session = self.session.clone();
-                self.call(protocol::set_model(&session, &provider, &id), Call::SetModel(full));
+        let items = protocol::model_items(j, &self.model);
+        if !want.is_empty() {
+            if items.iter().any(|m| m.value == want) {
+                self.set_model(want);
                 return;
             }
-            let name = j.text(&format!("{}.name", at));
-            if full.to_lowercase().contains(&needle) || name.to_lowercase().contains(&needle) {
-                if n < SHOWN {
-                    out.push_str(&format!("\n  {}  {}", full, name));
-                }
-                n += 1;
-            }
-            i += 1;
+            self.modal = Some(Modal::new(Pick::Models, want));
         }
-        let text = if total == 0 {
-            String::from("The model list is still loading. Try again in a moment.")
-        } else if n == 0 {
-            format!("No model matches \"{}\".", want)
-        } else {
-            let head = if want.is_empty() { format!("{} models", n) } else { format!("{} models match \"{}\"", n, want) };
-            let more = if n > SHOWN { format!("\n  … {} more", n - SHOWN) } else { String::new() };
-            format!("{}{}{}\n/models <word> searches. /models <id> switches.", head, out, more)
-        };
-        self.notice(&text);
+        if let Some(m) = &mut self.modal {
+            if m.pick == Pick::Models {
+                m.fill(items, "The model list is still loading. It fills in here.");
+            }
+        }
     }
 
-    fn show_sessions(&mut self, j: &Json) {
-        const SHOWN: usize = 15;
-        let total = j.count("data");
-        let mut out = format!("{} recent sessions", total);
-        let mut i = 0;
-        while i < total && i < SHOWN {
-            let id = j.text(&format!("data.{}.id", i));
-            let title = j.text(&format!("data.{}.title", i));
-            let here = if id == self.session { "  (this one)" } else { "" };
-            out.push_str(&format!("\n  {}  {}{}", id, if title.is_empty() { "untitled" } else { &title }, here));
-            i += 1;
+    /// Show the new model at once. The old one comes back if the server refuses.
+    fn set_model(&mut self, name: &str) {
+        let at = match name.find('/') {
+            Some(i) => i,
+            None => return,
+        };
+        if self.session.is_empty() {
+            self.model = name.to_string(); // the session is created with it
+            return;
         }
-        self.notice(&out);
+        let id = protocol::set_model(&self.session, &name[..at], &name[at + 1..]);
+        let before = std::mem::replace(&mut self.model, name.to_string());
+        self.call(id, Call::SetModel { name: name.to_string(), before });
+    }
+
+    fn choose(&mut self, pick: Pick, value: String) {
+        match pick {
+            Pick::Models => self.set_model(&value),
+            Pick::Sessions => {
+                if value != self.session {
+                    self.switch(&value);
+                    self.sync(false);
+                }
+            }
+        }
+    }
+
+    /// Keys go to the picker first, then to a question. Returns the ones that
+    /// neither of them wants.
+    fn on_overlay_key(&mut self, key: Key, now: i64) -> Option<Key> {
+        if let Some(m) = &mut self.modal {
+            let pick = m.pick;
+            match m.key(key) {
+                modal::Act::Stay => {}
+                modal::Act::Close => self.modal = None,
+                modal::Act::Choose(value) => {
+                    self.modal = None;
+                    self.choose(pick, value);
+                }
+            }
+            return None;
+        }
+        if !self.asks.is_empty() {
+            if let Key::Char(c) = key {
+                let decision = match c {
+                    '1' | 'a' => "once",
+                    '2' | 'A' => "always",
+                    '3' | 'd' => "reject",
+                    _ => "",
+                };
+                if !decision.is_empty() && self.input.text.is_empty() {
+                    if now >= self.armed_at {
+                        self.answer(decision);
+                        return None;
+                    }
+                    if self.next_ask {
+                        return None; // a second press meant for the one before
+                    }
+                }
+            }
+            return Some(key);
+        }
+        if !self.forms.is_empty() {
+            match key {
+                Key::Interrupt | Key::Expand | Key::PageUp | Key::PageDown => return Some(key),
+                _ => {}
+            }
+            match self.forms[0].key(key) {
+                ask::Act::Stay => {}
+                ask::Act::Send(body) => {
+                    let f = &self.forms[0];
+                    let id = protocol::answer_form(&f.session, &f.id, &body);
+                    let call = Call::FormAnswer(f.id.clone());
+                    self.call(id, call);
+                }
+                ask::Act::Cancel => {
+                    let f = self.forms.remove(0);
+                    self.call(protocol::cancel_form(&f.session, &f.id), Call::FormCancel);
+                    self.notice(&format!("Dismissed: {}", f.title));
+                }
+            }
+            return None;
+        }
+        Some(key)
     }
 
     // ---- keyboard ----
 
     fn on_key(&mut self, key: Key, now: i64) {
+        let key = match self.on_overlay_key(key, now) {
+            Some(key) => key,
+            None => return,
+        };
         let width = layout::input_width(self.cols);
         match key {
             Key::Char(c) => {
@@ -572,6 +821,7 @@ impl App {
             Key::PageUp => self.view.scroll_up(self.view.page()),
             Key::PageDown => self.view.scroll_down(self.view.page()),
             Key::Esc => self.view.to_end(),
+            Key::Expand => self.view.toggle_open(),
             Key::Eof => {
                 if self.input.text.is_empty() {
                     self.quit = true;
@@ -643,10 +893,33 @@ impl App {
             "/clear" => self.view.clear(),
             "/help" => self.help(),
             "/models" => {
-                let want = rest.to_string();
-                self.call(protocol::models(), Call::Models(want));
+                if rest.is_empty() {
+                    self.modal = Some(Modal::new(Pick::Models, ""));
+                }
+                self.call(protocol::models(), Call::Models(rest.to_string()));
             }
-            "/sessions" => self.call(protocol::sessions(), Call::Sessions),
+            "/sessions" => {
+                self.modal = Some(Modal::new(Pick::Sessions, rest));
+                self.call(protocol::sessions(&self.folder), Call::Sessions);
+            }
+            "/new" => {
+                if self.conn != Conn::Live {
+                    self.notice("Not connected, so there is no new session yet.");
+                    return;
+                }
+                self.switch("");
+                self.waiting.clear();
+                let model = self.model.clone();
+                self.call(protocol::create_session(&model), Call::Create);
+            }
+            "/diff" => {
+                if self.session.is_empty() {
+                    self.notice("There is no session yet.");
+                    return;
+                }
+                let session = self.session.clone();
+                self.call(protocol::diff(&session), Call::Diff(session));
+            }
             "/credits" => self.credits(),
             "/connect" => self.connect(),
             "/allow" => self.answer("once"),
@@ -662,7 +935,16 @@ impl App {
             return;
         }
         let ask = self.asks.remove(0);
-        self.call(protocol::answer(&ask.session, &ask.id, decision), Call::Reply);
+        self.armed_at = ffi::now_ms() + ARM_MS;
+        self.next_ask = true;
+        let what = match decision {
+            "once" => "Allowed once",
+            "always" => "Always allowed",
+            _ => "Rejected",
+        };
+        self.notice(&format!("{}: {} {}", what, ask.action, ask.resources.join("; ")));
+        let id = protocol::answer(&ask.session, &ask.id, decision);
+        self.call(id, Call::Answer(ask));
     }
 
     fn connect(&mut self) {
@@ -696,6 +978,7 @@ impl App {
         out.push_str("\n\nKeys\n  Enter sends. Alt-Enter, Shift-Enter or Ctrl-J starts a new line.");
         out.push_str("\n  Up and Down recall earlier prompts. PgUp and PgDn scroll. Esc returns to the end.");
         out.push_str("\n  Ctrl-Left and Ctrl-Right move by word. Ctrl-A, E, U, K and W edit the line.");
+        out.push_str("\n  Ctrl-O shows or clips long tool output and edits.");
         out.push_str("\n  Ctrl-C stops a reply, clears the prompt, or quits.");
         self.notice(&out);
     }

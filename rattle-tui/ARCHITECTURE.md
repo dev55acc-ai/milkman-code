@@ -18,6 +18,7 @@ repository does the agent work: models, tools, sessions and permissions.
                     +----------+----------- src/ (Rattle) ----v------------+
                     | app       state, event loop, commands                |
                     | protocol  API calls out, server events in            |
+                    | modal  ask  markdown  tools  rows                    |
                     | keys  input  viewport  layout  orbit  theme  ffi     |
                     +------------------------------------------------------+
 ~~~
@@ -72,8 +73,38 @@ Only `src/ffi.rt` contains `unsafe`. The rules for the boundary:
 | `protocol.rt` | Request paths and bodies, event decoding. The only module that knows the JSON |
 | `keys.rt` | Bytes to keys: UTF-8, VT and kitty sequences, bracketed paste |
 | `input.rt` | Multi-line composer, history, slash completion |
-| `viewport.rt` | Transcript, cached wrapping, scrollback |
+| `viewport.rt` | Transcript, cached rows, scrollback, merging history |
+| `rows.rt` | Styled rows, word wrap, and cleaning of untrusted text |
+| `markdown.rt` | Replies: headings, emphasis, code, lists, quotes, fences |
+| `tools.rt` | Tool and diff cards |
+| `modal.rt` | The filterable list behind `/models` and `/sessions` |
+| `ask.rt` | Permission cards and question forms |
 | `layout.rt`, `orbit.rt`, `theme.rt` | One frame: header, body, menu, composer, status |
+
+## Markdown and cards
+
+Each transcript block is laid out into rows of styled spans. A span is a range of the block's own
+text, so a long reply isn't stored twice. A row also keeps the Markdown state it started in. When
+text streams in, layout resumes from the last row, so the cost doesn't grow with the reply. While a
+line is still arriving, an opening mark is assumed to close later. When the reply ends it is laid out
+once more, and a mark without a partner is shown as written. Tables are shown as plain text.
+
+Tool cards show the file or command, `+N -M` for edits, and the first lines. An edit's preview comes
+from the tool's input, so it appears before the edit runs.
+
+## Loading and resync
+
+Opening a session and recovering from a dropped stream use the same steps:
+
+1. Ask for the session, its messages (newest first, 200 at a time) and its running subagents.
+2. Merge the messages into the transcript by id. Live events and stored messages lead to the same
+   ids: `text:<message>:<ordinal>`, `think:<message>:<ordinal>` and the tool call's id. A block that is
+   already there is updated in place, and a missing one goes in after its predecessor.
+3. Ask which sessions are running, and what waits for an answer.
+
+After a reconnect, paging stops at the first page with a message that is already on screen. Each load
+has a number, and replies that belong to an older one are dropped. Reconnecting waits 250 ms, 500 ms,
+1 s and then 2 s between tries.
 
 ## The server
 
@@ -103,13 +134,20 @@ the URI-encoded working directory.
 | --- | --- | --- |
 | `GET /api/info` | | Server version |
 | `GET /api/event` | | Event stream |
-| `POST /api/session` | `{}` | New session, `data.id` |
-| `GET /api/session` | | `/sessions` |
+| `POST /api/session` | `{}` or `{model}` | New session, `data.id` |
+| `GET /api/session?directory=&parentID=null` | | `/sessions`. With `parentID={id}`, subagents |
+| `GET /api/session/{id}` | | Model and usage of an opened session |
+| `GET /api/session/{id}/message?limit=200` | | History, with `order=desc` or `cursor` |
+| `GET /api/session/active` | | Whether the session is running |
+| `GET /api/session/{id}/diff?context=3` | | `/diff`: `data[] {file, patch, additions, deletions, status}` |
 | `POST /api/session/{id}/prompt` | `{text}` | Send. During a reply, it steers that reply |
 | `POST /api/session/{id}/interrupt` | `{}` | Ctrl-C |
 | `GET /api/model`, `GET /api/model/default` | | `/models`, header |
 | `POST /api/session/{id}/model` | `{model:{id,providerID}}` | `/models <id>`, 204 |
 | `POST /api/session/{id}/permission/{request}/reply` | `{decision}` | `once`, `always` or `reject`, 204 |
+| `POST /api/session/{id}/form/{form}/reply` | `{answer: {key: value}}` | Answers a question, 204 |
+| `DELETE /api/session/{id}/form/{form}` | | Dismisses it |
+| `GET /api/permission/request`, `GET /api/form` | | What still waits, after a load |
 
 Events arrive as `data: {id, type, data}` frames in a chunked response, with a
 `: heartbeat` comment every 15 seconds. There is no `event:` line. After 45 silent
@@ -125,9 +163,10 @@ seconds the client reconnects. `data.sessionID` says which session an event belo
 | `session.reasoning.delta`, `.ended` | the same | Thinking |
 | `session.tool.input.started` | `id, name` | Tool line. `called` doesn't repeat the name |
 | `session.tool.called` | `id, input` | The tool's main argument |
-| `session.tool.success`, `.failed` | `content[0].text`, `error.message` | Result |
+| `session.tool.success`, `.failed` | `content[].text`, `metadata.exit`, `error.message` | Result |
 | `session.usage.updated` | `cost, tokens` | Session totals |
-| `permission.asked`, `.replied` | `id, action, resources` | Question, including from subagents |
+| `permission.asked`, `.replied` | `id, action, resources, save` | Card, including from subagents |
+| `form.created`, `.replied`, `.cancelled` | `form.fields` | Question form |
 | `session.created` | `parentID` | Finds subagent sessions |
 | `session.retry.scheduled` | `error.message` | Notice |
 
@@ -140,15 +179,15 @@ local model, and against `tests/mock_server.py`, which splits its stream at awkw
 
 ## Roadmap
 
-1. **Core engine (this change).** Everything above.
-2. **Full OpenCode wiring.** Open an earlier session with its history, diff cards, an
-   interactive model picker, Markdown and syntax highlighting, and a resync of missed events
-   after a reconnect.
+1. **Core engine.** Done: the loop, renderer, client and server handling.
+2. **Full OpenCode wiring.** Done: pickers, history, Markdown, diffs, questions and resync.
 3. **Polish and release.** Account sign-in and credit balance, a subagent tree, direct HTTPS
    when `milkman` isn't installed, and a release build.
 
 ## Limits today
 
 - x86-64 Linux and WSL only, with an unofficial Rattle compiler and unchecked proofs.
-- After a reconnect, events sent in between are missing from the screen.
+- No syntax highlighting, and Markdown tables aren't aligned.
+- `/diff` covers the last turn, and the server needs a Git folder to track changes.
+- Prompts sent to the same session from another client show only after a load or a reconnect.
 - The balance and sign-in commands only point to the website and environment variables.

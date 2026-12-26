@@ -1,0 +1,233 @@
+//! A list over the transcript: move with the arrows, type to filter, Enter to
+//! choose, Esc to leave. The model and session pickers are both this.
+
+use crate::ffi;
+use crate::input::Composer;
+use crate::keys::Key;
+use crate::rows::clip;
+use crate::theme;
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum Pick {
+    Models,
+    Sessions,
+}
+
+pub struct Item {
+    pub value: String,
+    pub name: String,
+    pub about: String,  // dim, after the name
+    pub detail: String, // at the right edge
+    pub here: bool,     // the one in use
+}
+
+pub enum Act {
+    Stay,
+    Close,
+    Choose(String),
+}
+
+pub struct Modal {
+    pub pick: Pick,
+    filter: Composer,
+    items: Vec<Item>,
+    words: Vec<String>, // each item in lower case, for the filter
+    shown: Vec<usize>,
+    at: usize,
+    top: usize,
+    page: usize,
+    note: String, // shown when the list is empty
+}
+
+const MAX_W: usize = 100;
+const MAX_H: usize = 24;
+
+impl Modal {
+    pub fn new(pick: Pick, filter: &str) -> Modal {
+        let mut line = Composer::new();
+        line.set(filter);
+        Modal {
+            pick,
+            filter: line,
+            items: Vec::new(),
+            words: Vec::new(),
+            shown: Vec::new(),
+            at: 0,
+            top: 0,
+            page: 10,
+            note: String::from("Loading…"),
+        }
+    }
+
+    pub fn fill(&mut self, items: Vec<Item>, empty: &str) {
+        self.words.clear();
+        for item in items.iter() {
+            self.words.push(format!("{} {} {}", item.name, item.value, item.about).to_lowercase());
+        }
+        self.items = items;
+        self.note = empty.to_string();
+        self.refilter();
+        let mut i = 0;
+        while i < self.shown.len() {
+            if self.items[self.shown[i]].here {
+                self.at = i;
+            }
+            i += 1;
+        }
+    }
+
+    fn refilter(&mut self) {
+        let typed = self.filter.text.to_lowercase();
+        let mut shown = Vec::new();
+        for (i, words) in self.words.iter().enumerate() {
+            if typed.split_whitespace().all(|w| words.contains(w)) {
+                shown.push(i);
+            }
+        }
+        self.shown = shown;
+        self.at = 0;
+        self.top = 0;
+    }
+
+    fn down(&mut self, n: usize) {
+        let last = if self.shown.is_empty() { 0 } else { self.shown.len() - 1 };
+        self.at = if self.at + n > last { last } else { self.at + n };
+    }
+
+    fn up(&mut self, n: usize) {
+        self.at = if self.at > n { self.at - n } else { 0 };
+    }
+
+    pub fn key(&mut self, key: Key) -> Act {
+        let before = self.filter.text.len();
+        match key {
+            Key::Esc | Key::Interrupt | Key::Eof => return Act::Close,
+            Key::Enter => {
+                return match self.shown.get(self.at) {
+                    Some(i) => Act::Choose(self.items[*i].value.clone()),
+                    None => Act::Stay,
+                };
+            }
+            Key::Up => self.up(1),
+            Key::Down | Key::Tab => self.down(1),
+            Key::PageUp => self.up(self.page),
+            Key::PageDown => self.down(self.page),
+            Key::Home => self.up(self.shown.len()),
+            Key::End => self.down(self.shown.len()),
+            Key::Left => self.filter.left(),
+            Key::Right => self.filter.right(),
+            Key::WordLeft => self.filter.word_left(),
+            Key::WordRight => self.filter.word_right(),
+            Key::Char(c) => {
+                let mut b = [0u8; 4];
+                self.filter.insert(c.encode_utf8(&mut b));
+            }
+            Key::Paste(text) => self.filter.insert(&text.replace('\n', " ")),
+            Key::Backspace => self.filter.backspace(),
+            Key::Delete => self.filter.delete(),
+            Key::KillWord => self.filter.kill_word(),
+            Key::KillToStart => self.filter.kill_to_start(),
+            Key::KillToEnd => self.filter.kill_to_end(),
+            _ => {}
+        }
+        // Every edit changes the length, since typing only inserts.
+        if self.filter.text.len() != before {
+            self.refilter();
+        }
+        Act::Stay
+    }
+
+    /// Draw inside rows y to y + room. Returns where the cursor goes.
+    pub fn draw(&mut self, cols: usize, y: usize, room: usize) -> Option<(usize, usize)> {
+        let w = if cols > MAX_W + 4 { MAX_W } else if cols > 24 { cols - 4 } else { cols };
+        let h = if room > MAX_H { MAX_H } else { room };
+        if h < 5 || w < 12 {
+            return None;
+        }
+        let x = (cols - w) / 2;
+        let y = y + (room - h) / 2;
+        let inner = w - 4;
+        let list = h - 4; // borders, the filter and the footer
+        self.page = if list > 1 { list - 1 } else { 1 };
+        if self.at < self.top {
+            self.top = self.at;
+        }
+        if self.at >= self.top + list {
+            self.top = self.at + 1 - list;
+        }
+
+        let bg = theme::PANEL;
+        let title = match self.pick {
+            Pick::Models => " Models ",
+            Pick::Sessions => " Sessions ",
+        };
+        let edge = "─".repeat(w - 2);
+        if x > 0 {
+            // A margin, so the transcript's marks don't touch the frame.
+            let mut i = 0;
+            while i < h {
+                ffi::put(x - 1, y + i, &" ".repeat(w + 2), theme::TEXT, theme::BG, theme::PLAIN, w + 2);
+                i += 1;
+            }
+        }
+        ffi::put(x, y, &format!("╭{}╮", edge), theme::VIOLET, bg, theme::PLAIN, w);
+        let used = ffi::put(x + 2, y, title, theme::GOLD, bg, theme::BOLD, inner);
+        let count = if self.shown.len() == self.items.len() {
+            format!("{} ", self.items.len())
+        } else {
+            format!("{} of {} ", self.shown.len(), self.items.len())
+        };
+        if !self.items.is_empty() && used < inner {
+            ffi::put(x + 2 + used, y, &count, theme::DIM, bg, theme::PLAIN, inner - used);
+        }
+        let mut i = 1;
+        while i < h - 1 {
+            ffi::put(x, y + i, &format!("│{}│", " ".repeat(w - 2)), theme::VIOLET, bg, theme::PLAIN, w);
+            i += 1;
+        }
+        ffi::put(x, y + h - 1, &format!("╰{}╯", edge), theme::VIOLET, bg, theme::PLAIN, w);
+
+        ffi::put(x + 2, y + 1, ">", theme::GOLD, bg, theme::BOLD, 1);
+        let room = inner - 2;
+        if self.filter.text.is_empty() {
+            ffi::put(x + 4, y + 1, "Type to filter", theme::DIM, bg, theme::PLAIN, room);
+        } else {
+            ffi::put(x + 4, y + 1, &self.filter.text, theme::TEXT, bg, theme::PLAIN, room);
+        }
+        let col = ffi::text_width(&self.filter.text[..self.filter.cursor]);
+        let cursor = (x + 4 + if col < room { col } else { room - 1 }, y + 1);
+
+        if self.shown.is_empty() {
+            let note = if self.items.is_empty() { self.note.clone() } else { String::from("Nothing matches.") };
+            ffi::put(x + 2, y + 2, &clip(&note, inner), theme::DIM, bg, theme::PLAIN, inner);
+        }
+        let mut i = 0;
+        while i < list && self.top + i < self.shown.len() {
+            let item = &self.items[self.shown[self.top + i]];
+            line(item, self.top + i == self.at, x + 1, y + 2 + i, w - 2);
+            i += 1;
+        }
+
+        ffi::put(x + 2, y + h - 2, "↑↓ move  Enter choose  Esc close", theme::DIM, bg, theme::PLAIN, inner);
+        Some(cursor)
+    }
+}
+
+fn line(item: &Item, on: bool, x: usize, y: usize, w: usize) {
+    let bg = if on { theme::PICK } else { theme::PANEL };
+    ffi::put(x, y, &" ".repeat(w), theme::TEXT, bg, theme::PLAIN, w);
+    ffi::put(x + 1, y, if on { ">" } else { " " }, theme::GOLD, bg, theme::BOLD, 1);
+    ffi::put(x + 3, y, if item.here { "●" } else { " " }, theme::GREEN, bg, theme::BOLD, 1);
+    let mut room = w - 6;
+    let detail = ffi::text_width(&item.detail);
+    if detail > 0 && detail + 20 < room {
+        ffi::put(x + w - 1 - detail, y, &item.detail, theme::DIM, bg, theme::PLAIN, detail);
+        room -= detail + 2;
+    }
+    let color = if on || item.here { theme::GOLD } else { theme::TEXT };
+    let used = ffi::put(x + 5, y, &clip(&item.name, room), color, bg, if on { theme::BOLD } else { theme::PLAIN }, room);
+    if used + 6 < room {
+        let left = room - used - 2;
+        ffi::put(x + 7 + used, y, &clip(&item.about, left), if on { theme::LILAC } else { theme::DIM }, bg, theme::PLAIN, left);
+    }
+}
