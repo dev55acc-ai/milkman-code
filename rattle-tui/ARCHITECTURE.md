@@ -53,6 +53,36 @@ frame and after a resize, and never otherwise.
 - Model and tool text is untrusted. Escape sequences are stripped, and the renderer replaces
   any control character that remains.
 
+## Scenes and workspace
+
+The poll loop owns the scene clock. Intro starts alongside the server: pull out of the
+galaxy by 900 ms, assemble the wordmark from 700 to 1700 ms, and move into Home by 2600 ms.
+A decoded key ends it and goes through normal input. `/intro` uses the same clock and
+returns to the previous layout without replacing the composer. With reduced motion, there
+are no decorative deadlines. A small terminal skips the intro.
+
+`tools/gen-art.py` turns the homepage's galaxy cells and the fisherman's gold into a
+checked-in palette and cell table. The renderer unprojects the tilted disc, rotates it and
+samples the original cell's glyph and color together. The wordmark uses two raster sizes
+from a serif font, with bevels baked into the mask. Home reserves a clear column for the
+composer and clips the galaxy to the right; narrower terminals omit it. Home stops turning
+after ten quiet seconds. Animation shares the 33 ms frame budget, samples the clock rather
+than counting frames, and finishes early after repeated presents over 90 ms.
+
+A prompt, opened session or transcript notice starts the 450 ms move into Chat. A cleared
+or new empty session returns Home. Chat puts art on its header and edges. A split gives
+Chat 58% and animates the workbench for 200 ms without rewrapping the transcript each
+frame. Below 104 columns it shows one pane at a time. The first edit or subagent can open
+the workbench at 116 columns until the user chooses a layout. File rows and diffs come
+from transcript cards; agents, MCP and usage use the same state as their pickers.
+
+Questions and pickers get the keys first. Tab completes before it changes focus; Esc
+returns to the composer, and text typed in the workbench goes to the composer. Resize
+keeps the draft, transcript anchor and workbench selection. PTY tests cover scene timing,
+input during motion, focus, real data, tiny resizes, busy and idle writes, and echo under
+load. Runtime tests check art sampling and differential output; the capture tool uses the
+same PTY screen to record the scenes.
+
 ## C and Rattle
 
 Only `src/ffi.rt` contains `unsafe`. The rules for the boundary:
