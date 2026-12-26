@@ -46,8 +46,8 @@ const open = (messages: object[], verbosity: "medium" | "high") =>
   })
 type App = Awaited<ReturnType<typeof open>>
 
-// Below the status bar and the tab strip.
-const top = 3
+// Below the 1-line status bar and the tab strip.
+const top = 2
 const rowOf = (frame: string, text: string) => frame.split("\n").findIndex((line) => line.includes(text))
 
 async function command(app: App, title: string) {

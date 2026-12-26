@@ -1341,6 +1341,11 @@ export function Prompt(props: PromptProps) {
       return false
     }
     const usesModel = !props.sessionID || store.mode !== "shell"
+    // MilkMan lists router models before a key exists. Sending then is a dead turn, so ask for /connect first.
+    if (usesModel && !connected() && selection.providerID === "milkman") {
+      void promptModelWarning()
+      return false
+    }
     // A provider that uses an identity has no models while signed out; the server's answer asks for the sign-in.
     const identity = (data.location.provider.list(currentLocation.ref) ?? []).find(
       (provider) => provider.id === selection.providerID,

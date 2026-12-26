@@ -495,14 +495,22 @@ test("vertical session tabs switch to horizontal below readable content width", 
     },
   })
   await setup.ready
-  await setup.waitForFrame((frame) => frame.split("\n")[1].slice(0, 42).includes(session.title))
+  await setup.waitForFrame((frame) => verticalTabRail(frame, session.title))
 
   setup.resize(100, 30)
-  await setup.waitForFrame((frame) => frame.includes(session.title) && !frame.split("\n")[1]?.slice(0, 42).includes(session.title))
+  await setup.waitForFrame((frame) => frame.includes(session.title) && !verticalTabRail(frame, session.title))
   expect(setup.captureCharFrame()).not.toContain("⌕")
   setup.resize(120, 30)
-  await setup.waitForFrame((frame) => frame.split("\n")[1].slice(0, 42).includes(session.title))
+  await setup.waitForFrame((frame) => verticalTabRail(frame, session.title))
 })
+
+function verticalTabRail(frame: string, title: string) {
+  const lines = frame.split("\n")
+  return (
+    lines.some((line) => line.slice(0, 42).includes(title)) &&
+    lines.some((line) => line.slice(0, 42).includes("New session"))
+  )
+}
 
 test("narrow vertical session tabs collapse to a compact rail with the terminal", async () => {
   await using state = await tmpdir()

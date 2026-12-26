@@ -2,13 +2,19 @@ import { describe, expect, test } from "bun:test"
 import { hasConnectedProvider } from "../../src/util/connected-provider"
 
 const opencode = { providerID: "opencode", status: "active" } as const
+const milkman = { providerID: "milkman", status: "active" } as const
 const ollama = { providerID: "ollama", status: "active" } as const
-const providers = [{ id: "opencode" }, { id: "ollama" }]
+const providers = [{ id: "opencode" }, { id: "milkman" }, { id: "ollama" }]
 
 describe("hasConnectedProvider", () => {
   test.each<[string, Parameters<typeof hasConnectedProvider>[0], boolean]>([
     ["nothing listed", { integrations: [], providers: [], models: [] }, false],
     ["only OpenCode's keyless models", { integrations: [{ connections: [] }], providers, models: [opencode] }, false],
+    [
+      "only MilkMan router models before a key is connected",
+      { integrations: [{ connections: [] }], providers, models: [opencode, milkman] },
+      false,
+    ],
     [
       "a stored credential",
       {

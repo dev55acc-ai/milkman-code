@@ -27,6 +27,7 @@ import { useData } from "./data"
 import { usePermission } from "./permission"
 import { useLocation } from "./location"
 import { parse } from "../util/model"
+import { milkmanKey, openrouterKey } from "../milkman/router"
 
 export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
   name: "Local",
@@ -216,6 +217,12 @@ export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
           if (isModelValid(item)) {
             return item
           }
+        }
+
+        // MilkMan lists router models before a key exists. With only OPENROUTER_API_KEY, run Astra.
+        if (!milkmanKey() && openrouterKey()) {
+          const byok = { providerID: "openrouter", modelID: "openai/gpt-6.3-astra" }
+          if (isModelValid(byok)) return byok
         }
 
         const model = models()?.[0]

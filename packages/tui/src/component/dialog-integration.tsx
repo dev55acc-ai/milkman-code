@@ -172,7 +172,14 @@ export function DialogIntegration(
         // Matches the ID too, so "google" finds the Google integration that shows as "Gemini API key", and what is
         // listed under the row, so "claude" finds Anthropic.
         searchText: [integration.id, ...members.slice(1).flatMap((member) => [member.id, member.name])].join(" "),
-        description: choices.length === 0 ? "Environment only" : undefined,
+        description:
+          choices.length === 0
+            ? "Environment only"
+            : integration.id === "milkman"
+              ? "MilkMan API key"
+              : integration.id === "openrouter"
+                ? "Paste a key to run gpt-6.3-astra"
+                : undefined,
         footer: status ? "Sign in required →" : connectionSummary({ connections }) || undefined,
         footerColor: status ? theme.text.feedback.warning.base : undefined,
         category,

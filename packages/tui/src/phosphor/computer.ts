@@ -1,68 +1,61 @@
-/** Violet phosphor computer drawn for the approved v2 still. */
+/** Minimal violet phosphor orbit for the MilkMan canvas. */
 
-export const PHOSPHOR_WIDTH = 38
-export const PHOSPHOR_HEIGHT = 22
+export const PHOSPHOR_WIDTH = 21
+export const PHOSPHOR_HEIGHT = 7
+export const PHOSPHOR_FPS = 9
 
-const BODY = "0123456789abcdef"
+/** Clockwise cells of a 7-line ellipse. Particles step along this path. */
+const PATH = [
+  [10, 0],
+  [13, 0],
+  [16, 1],
+  [18, 2],
+  [19, 3],
+  [18, 4],
+  [16, 5],
+  [13, 6],
+  [10, 6],
+  [7, 6],
+  [4, 5],
+  [2, 4],
+  [1, 3],
+  [2, 2],
+  [4, 1],
+  [7, 0],
+] as const
 
-/**
- * Hex silhouette of the approved CRT: monitor, face, stand, and keyboard.
- * Spaces stay black. Digits are the phosphor body.
- */
-const ART = [
-  "                                      ",
-  "      88888888888888888888888888      ",
-  "     8a888888888888888888888888a8     ",
-  "     8a8                      8a8     ",
-  "     8a8    ee          ee    8a8     ",
-  "     8a8    ee          ee    8a8     ",
-  "     8a8                      8a8     ",
-  "     8a8      eeeeeeeeee      8a8     ",
-  "     8a8                      8a8     ",
-  "     8a888888888888888888888888a8     ",
-  "      88888888888888888888888888      ",
-  "               88888888               ",
-  "               88888888               ",
-  "          888888888888888888          ",
-  "     8888888888888888888888888888     ",
-  "     8 8 8 8 8 8 8 8 8 8 8 8 8 8      ",
-  "     8888888888888888888888888888     ",
-  "                                      ",
-  "                                      ",
-  "                                      ",
-  "                                      ",
-  "                                      ",
-]
+const RING = [".", ":", ".", "*", ".", ":", ".", "+", ".", ":", ".", "*", ".", ":", ".", "+"] as const
 
-export type PhosphorCell = { glyph: string; glow: 0 | 1 | 2 | 3; screen: boolean }
+const BODIES = [
+  { glyph: "o", step: 0, glow: 3 as const },
+  { glyph: "*", step: 5, glow: 2 as const },
+  { glyph: "+", step: 10, glow: 2 as const },
+] as const
+
+export type PhosphorCell = { glyph: string; glow: 0 | 1 | 2 | 3 }
 
 export function phosphorFrame(tick: number, animate = true): PhosphorCell[][] {
-  return ART.map((row, y) =>
-    [...row].map((glyph, x) => {
-      if (glyph === " ") return { glyph: " ", glow: 0, screen: false }
-      const seed = hash(x, y, 0)
-      const screen = y >= 3 && y <= 8 && x >= 8 && x <= 29
-      const shimmer = animate && (seed + tick) % 23 === 0
-      const drawn = shimmer ? BODY[(seed + tick) % BODY.length]! : glyph
-      const glow = glowFor(glyph, seed, tick, animate)
-      return { glyph: drawn, glow, screen }
-    }),
+  const grid = Array.from({ length: PHOSPHOR_HEIGHT }, () =>
+    Array.from({ length: PHOSPHOR_WIDTH }, (): PhosphorCell => ({ glyph: " ", glow: 0 })),
   )
+  const spin = animate ? tick : 0
+  for (const [index, glyph] of RING.entries()) {
+    const cell = PATH[(index + spin) % PATH.length]!
+    plot(grid, cell[0], cell[1], glyph, 1)
+  }
+  for (const body of BODIES) {
+    const cell = PATH[(body.step + spin) % PATH.length]!
+    plot(grid, cell[0], cell[1], body.glyph, body.glow)
+  }
+  grid[3]![10] = { glyph: "*", glow: 3 }
+  return grid
 }
 
 export function phosphorLines(tick: number, animate = true) {
   return phosphorFrame(tick, animate).map((row) => row.map((cell) => cell.glyph).join(""))
 }
 
-function glowFor(glyph: string, seed: number, tick: number, animate: boolean): 0 | 1 | 2 | 3 {
-  const base = glyph === "e" || glyph === "a" ? 3 : glyph === "8" ? 2 : 1
-  if (!animate) return base
-  const shimmer = (seed + Math.floor(tick / 2)) % 19
-  if (shimmer !== 0) return base
-  if (base === 3) return 2
-  return 3
-}
-
-function hash(x: number, y: number, tick: number) {
-  return Math.abs((x * 374761393 + y * 668265263 + tick * 1274126177) | 0)
+function plot(grid: PhosphorCell[][], x: number, y: number, glyph: string, glow: 0 | 1 | 2 | 3) {
+  if (grid[y]![x]!.glow > glow) return
+  grid[y]![x] = { glyph, glow }
 }
