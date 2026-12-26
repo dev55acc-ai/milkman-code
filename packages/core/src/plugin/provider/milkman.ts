@@ -81,6 +81,13 @@ export function make(origin?: string) {
           },
           models: state.models?.length ? state.models : catalog(),
         })
+        // Bundled catalogs can lag the live OpenRouter list. Keep the BYOK default selectable.
+        if (!process.env[keyEnv] && process.env.OPENROUTER_API_KEY && providers.get(Provider.ID.openrouter)) {
+          providers.models.update(Provider.ID.openrouter, byokModelID, (model) => {
+            if (!model.name || model.name === byokModelID) model.name = "GPT-6.3 Astra"
+            model.modelID = Model.ID.make(byokModelID)
+          })
+        }
       })
 
       yield* ctx.model.transform((editor) => {

@@ -40,10 +40,19 @@ jobs:
           bun-version: 1.4.4
           cache: "false"
 
+      - name: Resolve release version
+        id: release
+        run: |
+          set -euo pipefail
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            echo "version=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Build CLI
         working-directory: packages/cli
         env:
           OPENCODE_TARGET: ${{ matrix.target }}
+          OPENCODE_VERSION: ${{ steps.release.outputs.version }}
           BUN_COMPILE_RELEASE: bun-v1.4.4
           GITHUB_TOKEN: ${{ github.token }}
         run: bun run build -- --skip-web-ui
@@ -85,6 +94,11 @@ jobs:
     permissions:
       contents: write
     steps:
+      - name: Check out
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+
       - name: Download archives
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
@@ -100,6 +114,7 @@ jobs:
       - name: Attach archives to the tag
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
           tag="${GITHUB_REF_NAME}"
@@ -112,8 +127,8 @@ jobs:
             "" \
             "Or connect with well-known discovery: opencode auth login https://milkmaninc.com" \
             > notes.md
-          if gh release view "$tag" >/dev/null 2>&1; then
-            gh release upload "$tag" "${files[@]}" --clobber
+          if gh release view "$tag" --repo "$GH_REPO" >/dev/null 2>&1; then
+            gh release upload "$tag" "${files[@]}" --clobber --repo "$GH_REPO"
           else
-            gh release create "$tag" "${files[@]}" --title "MilkMan Code ${tag}" --notes-file notes.md
+            gh release create "$tag" "${files[@]}" --title "MilkMan Code ${tag}" --notes-file notes.md --repo "$GH_REPO"
           fi
