@@ -149,6 +149,19 @@ fi
 
 chmod +x "$INSTALL_DIR/milkman" "$INSTALL_DIR/opencode"
 
+# ~/.local/bin is already on PATH for many shells, so a symlink makes milkman
+# available immediately without opening a new terminal.
+local_bin="$HOME/.local/bin"
+local_bin_on_path=false
+case ":${PATH}:" in
+  *":${local_bin}:"*) local_bin_on_path=true ;;
+esac
+if [[ "$local_bin_on_path" == "true" || -d "$local_bin" ]]; then
+  mkdir -p "$local_bin"
+  ln -sfn "$INSTALL_DIR/milkman" "$local_bin/milkman"
+  ln -sfn "$INSTALL_DIR/opencode" "$local_bin/opencode"
+fi
+
 if [[ -z "$api_key" && -t 0 ]]; then
   read -r -s -p "MilkMan API key (leave blank to skip): " api_key
   echo
@@ -176,5 +189,11 @@ if [[ "$no_modify_path" == "false" ]]; then
 fi
 
 echo "Installed MilkMan Code to ${INSTALL_DIR}"
-echo "Open a new shell, then run: milkman auth login"
+if command -v milkman >/dev/null 2>&1; then
+  echo "Run: milkman"
+else
+  echo "milkman is not on PATH in this shell. Run:"
+  echo "export PATH=\"\$HOME/.milkman/bin:\$PATH\" && milkman"
+fi
+echo "Then: milkman auth login"
 echo "Or connect with well-known discovery: opencode auth login https://milkmaninc.com"

@@ -2,6 +2,7 @@ import { Integration } from "@opencode/core/integration"
 import { Model } from "@opencode/core/model"
 import { Plugin } from "@opencode/core/plugin"
 import { PluginHost } from "@opencode/core/plugin/host"
+import { ModelsDevPlugin } from "@opencode/core/plugin/models-dev"
 import { ProviderPlugins } from "@opencode/core/plugin/provider"
 import { make, MilkmanPlugin } from "@opencode/core/plugin/provider/milkman"
 import { Provider } from "@opencode/core/provider"
@@ -21,6 +22,12 @@ const addPlugin = Effect.fn(function* (origin?: string) {
   const plugin = yield* Plugin.Service
   const host = yield* PluginHost.make(plugin, "test")
   yield* make(origin).effect(host)
+})
+
+const addModelsDev = Effect.fn(function* () {
+  const plugin = yield* Plugin.Service
+  const host = yield* PluginHost.make(plugin, "test")
+  yield* ModelsDevPlugin.effect(host)
 })
 
 describe("MilkmanPlugin", () => {
@@ -67,6 +74,29 @@ describe("MilkmanPlugin", () => {
           }),
         ),
       (server) => Effect.promise(() => server.stop(true)),
+    ),
+  )
+
+  it.live("defaults to OpenRouter openai/gpt-6.3-astra when only OPENROUTER_API_KEY is set", () =>
+    withEnv({ MILKMAN_API_KEY: undefined, OPENROUTER_API_KEY: "or-test" }, () =>
+      Effect.acquireUseRelease(
+        Effect.sync(() => Bun.serve({ port: 0, fetch: () => Response.json({ object: "list", data: [] }) })),
+        (server) =>
+          Effect.gen(function* () {
+            yield* addModelsDev()
+            yield* addPlugin(`${server.url.origin}/v1`)
+            const models = yield* Model.Service
+            expect(yield* models.get(Provider.ID.openrouter, Model.ID.make("openai/gpt-6.3-astra"))).toMatchObject({
+              providerID: Provider.ID.openrouter,
+              id: "openai/gpt-6.3-astra",
+            })
+            expect(yield* models.default()).toMatchObject({
+              providerID: Provider.ID.openrouter,
+              id: "openai/gpt-6.3-astra",
+            })
+          }),
+        (server) => Effect.promise(() => server.stop(true)),
+      ),
     ),
   )
 
