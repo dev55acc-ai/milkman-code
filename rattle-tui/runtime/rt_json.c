@@ -2,6 +2,8 @@
  *
  * A document is a private copy of the text plus a flat array of nodes linked by
  * child and sibling. Paths are dotted keys and array indexes, as "data.0.id".
+ * In an object, "#2" is the third member, whatever its name. That reads names
+ * the server doesn't choose, which may hold dots.
  * A handle is the document's address as an integer, and 0 means "not JSON". */
 #include "rt.h"
 #include <errno.h>
@@ -291,6 +293,13 @@ static const Node *find(int64_t doc, const uint8_t *path, size_t plen) {
                 d->seen[depth].kid = kid;
                 d->seen[depth].index = want;
             }
+        } else if (n->type == T_OBJ && path[i] == '#' && j > i + 1) {
+            size_t want = 0;
+            for (size_t k = i + 1; k < j; k++) {
+                if (path[k] < '0' || path[k] > '9' || want > INT32_MAX) return NULL;
+                want = want * 10 + (size_t)(path[k] - '0');
+            }
+            for (; kid >= 0 && want > 0; want--) kid = d->nodes[kid].next;
         } else if (n->type == T_OBJ) {
             while (kid >= 0) {
                 const Node *m = &d->nodes[kid];
@@ -315,6 +324,14 @@ int64_t rt_json_str(int64_t doc, const uint8_t *path, size_t plen, uint8_t *out,
     if (!n || n->type != T_STR) return -1;
     const Doc *d = (const Doc *)(intptr_t)doc;
     return (int64_t)unescape(d->text + n->start, n->end - n->start, out, cap);
+}
+
+/* Decoded length of the name of the member at path, or -1 when it has none. */
+int64_t rt_json_key(int64_t doc, const uint8_t *path, size_t plen, uint8_t *out, size_t cap) {
+    const Node *n = find(doc, path, plen);
+    if (!n || n->key_start == 0) return -1;
+    const Doc *d = (const Doc *)(intptr_t)doc;
+    return (int64_t)unescape(d->text + n->key_start, n->key_end - n->key_start, out, cap);
 }
 
 /* The source text of any value, for showing a tool's input. */

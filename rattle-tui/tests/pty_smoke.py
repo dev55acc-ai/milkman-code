@@ -61,6 +61,9 @@ def gone(pid, seconds=5):
 class Live:
     """The TUI with the real server, in a folder whose model is a local fake."""
 
+    def __init__(self, **config):
+        self.config = config
+
     def __enter__(self):
         self.dir = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
         self.llm = provider()
@@ -77,6 +80,7 @@ class Live:
                     "models": {"echo": {"name": "Echo"}, "other": {"name": "Other One"}},
                 }
             },
+            **self.config,
         }
         subprocess.run(["git", "init", "-q", self.work], check=True)  # the server tracks changes with Git
         with open(f"{self.work}/opencode.json", "w") as f:
@@ -665,6 +669,8 @@ def small_windows():
         t.wait("Unclosed **mark")
         steps = (
             (lambda: t.send("/models\r"), "Esc close", lambda: t.send("\x1b")),
+            (lambda: t.send("/mcp\r"), "MCP servers", lambda: t.send("\x1b")),
+            (lambda: t.send("/status\r"), "Status", lambda: t.send("\x1b")),
             (lambda: m.event("permission.asked", id="per_1", sessionID=SID, action="shell", resources=["word " * 60, "ls"]), "MilkMan wants", lambda: t.send("\x153")),
             (lambda: t.send("question\r"), "Esc dismisses", lambda: t.send("\x1b")),
         )
@@ -1059,10 +1065,204 @@ def live_swarm():
         one_clear(t)
 
 
+def closed(t):
+    t.wait(lambda: "Esc close" not in t.screen.text(), 3, "it to close")
+
+
+def mcp():
+    """/mcp: states, errors, Enter and Space over HTTP, live events, hotkeys and filter, header badge, empty state"""
+    with Attached() as (t, m):
+        s = t.screen
+        assert "MCP" not in s.lines()[0]
+        t.send("/mcp\r")
+        t.wait("No MCP servers are set up")
+        t.wait("milkman mcp add NAME")
+        assert "opencode.json" in s.text()
+        long = "spawn failed: " + "very " * 25 + "wrong at the end"
+        m.mcp = [{"name": "docs", "status": {"status": "disabled"}}]
+        m.mcp_set("broken", "failed", long)  # its event fills the open panel
+        t.wait("● failed")
+        m.mcp_set("files", "connected", title="File Tools")
+        m.mcp_set("hub", "needs_auth", "Unauthorized")
+        m.mcp_set("a/b x", "disabled")
+        t.wait("● needs sign-in")
+        text = s.text()
+        assert "File Tools" in text and "milkman mcp auth hub" in text and text.count("○ disabled") == 2, text
+        assert s.look("● connected")[0] == GREEN and s.look("● failed")[0] == RED and s.look("● needs sign-in")[0] == GOLD
+        assert s.look("○ disabled")[0] == DIM
+        head = s.lines()[0]
+        assert "MCP ●1 ✗1 !1" in head and s.look("●1")[0] == GREEN and s.look("✗1")[0] == RED, head
+
+        posts = lambda: [v for v in m.log if v.startswith("POST /api/experimental")]
+        assert "wrong at the end" in text, "the chosen row's error shows in full below the list"
+        t.send("\x1b[B")  # from broken, the first to come, to docs
+        m.settle.clear()
+        t.send("\r")
+        t.wait("◌ connecting")
+        t.send("\r \r")  # busy, so these do nothing
+        t.pump(0.3)
+        assert posts() == ["POST /api/experimental/mcp/docs/connect"], posts()
+        m.settle.set()
+        t.wait(lambda: s.text().count("● connected") == 2, 3, "docs to connect")
+        assert "MCP ●2" in s.lines()[0] and "Esc close" in s.text()
+        t.send(" ")
+        t.wait(lambda: s.text().count("● connected") == 1, 3, "docs to disconnect")
+        assert posts()[1:] == ["POST /api/experimental/mcp/docs/disconnect"], posts()
+
+        t.send("\x1b[A")  # a failed one is tried again
+        m.mcp_errors["broken"] = "still no good"
+        t.send("\r")
+        t.wait("still no good")
+        t.wait("● failed")
+        t.send("\x1b[A\r")  # a name that must be escaped
+        t.wait(lambda: s.text().count("● connected") == 2, 3, "a/b x to connect")
+        assert posts()[-1] == "POST /api/experimental/mcp/a%2Fb%20x/connect", posts()
+
+        asked = lambda: m.log.count("GET /api/mcp")
+        t.pump(0.3)
+        before = asked()
+        t.send("r")
+        t.wait(lambda: asked() == before + 1, 3, "r to refresh")
+        assert "> Type to filter, or / first" in s.text()
+        t.send("/r")
+        t.wait("> r")  # now a letter like any other
+        assert asked() == before + 1
+        t.send("\x7ffil")
+        t.wait("1 of 5")
+        m.mcp = [r for r in m.mcp if r["name"] != "files"]
+        t.send("\r")
+        t.wait("MCP server not found: files.")
+        t.wait("Nothing matches.")
+        t.send("\x1b")
+        closed(t)
+
+        t.pump(0.3)
+        before = asked()
+        m.raw(b'data: {"type":"mcp.status.changed","data":{"server":"docs"}}\n\n' * 200)
+        t.pump(0.6)
+        burst = asked() - before
+        assert 1 <= burst < 20, f"{burst} requests for 200 events"
+        m.mcp_set("late", "failed", "gone")
+        t.wait("✗2")
+        m.drop()
+        m.mcp = []
+        t.wait(lambda: "MCP" not in s.lines()[0] and "● LIVE" in s.text(), 5, "the badge to follow a reconnect")
+        one_clear(t)
+        return f"{burst} requests for 200 events"
+
+
+def lsp():
+    """/lsp: servers from all config files, honest about what runs, true and false, filter, empty state"""
+    with Attached() as (t, m):
+        s = t.screen
+        t.send("/lsp\r")
+        t.wait("No language servers are set up")
+        t.wait("can't run language servers yet")
+        doc = lambda lsp: {"type": "document", "path": "x", "info": {"lsp": lsp}}
+        m.config = [doc({"rust": {"command": ["old-one"]}, "old": {"command": ["gone"]}}), {"type": "directory", "path": "y"}, {"type": "document", "path": "z", "info": {}},
+                    doc({"rust": {"command": ["rust-analyzer", "--log"], "extensions": [".rs", ".ron"]}, "vue.js": {"disabled": True}})]
+        m.event("config.updated")
+        t.wait("rust-analyzer --log  .rs .ron")
+        text = s.text()
+        assert "old-one" not in text and "vue.js" in text and "○ disabled" in text and text.count("○ not running") == 2, text
+        assert "● " not in "\n".join(s.lines()[2:]), "nothing may look as if it runs"
+        t.send("\r")
+        t.pump(0.2)
+        assert "Esc close" in s.text(), "Enter has nothing to do here"
+        t.send("vue")
+        t.wait("1 of 3")
+        t.send("\x7f\x7f\x7f")
+        m.config.append(doc(True))
+        t.send("r")
+        t.wait("built-in servers")
+        assert "rust-analyzer" not in s.text()
+        m.config.append(doc(False))
+        t.send("r")
+        t.wait("No language servers are set up")
+        t.send("\x1b")
+        closed(t)
+        assert not any("lsp" in v for v in m.log), "the server has no such route"
+        one_clear(t)
+
+
+def status():
+    """/status: server, model, agent, usage, MCP, LSP, subagents, plugins and providers, live; Enter opens a row"""
+    with Attached() as (t, m):
+        s = t.screen
+        m.mcp = [{"name": "one", "status": {"status": "connected"}}, {"name": "two", "status": {"status": "failed", "error": "x"}}]
+        m.config = [{"type": "document", "info": {"lsp": {"go": {"command": ["gopls"]}}}}]
+        m.plugins.append({"source": {"type": "local", "path": "/p.ts"}, "state": {"status": "failed", "error": "bad"}})
+        row = lambda name: next((v for v in s.lines() if f" {name} " in v and "│" in v), "")
+        t.send("/status\r")
+        t.wait("1 connected, 1 failed")
+        t.wait("1 configured, none running")
+        t.wait("1 added, 3 built in, failed: /p.ts")
+        t.wait("Mock AI")
+        assert "milkman mock  pid 1" in row("Server") and "● live" in row("Server"), s.text()
+        assert "/a b" in row("Folder") and "mock/vendor/model-x" in row("Model") and SID in row("Session"), s.text()
+        assert "Off AI" not in s.text() and "S3cret" not in s.text() and "none" in row("Subagents"), s.text()
+        m.event("session.usage.updated", cost=0.25, tokens={"input": 1500, "output": 20})
+        t.wait("1.5k tokens in, 20 out, $0.2500")
+        m.child("ses_kid1", "explore", "Map the parser")
+        t.wait("1 working, 1 in all")
+        m.mcp_set("two", "connected")
+        t.wait("2 connected")
+        t.send("\r")
+        t.pump(0.2)
+        assert "Esc close" in s.text(), "the server row opens nothing"
+        t.send("mcp\r")
+        t.wait("connect/disconnect")
+        t.wait("● connected")
+        t.send("\x1b")
+        closed(t)
+        t.send("/status\r")
+        t.wait("Subagents")
+        t.send("subag\r")
+        t.wait("Map the parser")
+        t.send("\x1b")
+        closed(t)
+        one_clear(t)
+
+
+def live_setup():
+    """real milkman serve: /mcp connects, fails and toggles a real MCP server, then /lsp and /status"""
+    here = os.path.dirname(os.path.abspath(__file__))
+    tool = {"type": "local", "command": ["python3", f"{here}/mcp_server.py"]}
+    servers = {"demo": tool, "off.one two": {**tool, "disabled": True}, "broken": {"type": "local", "command": ["/no/such/program"]}}
+    with Live(mcp={"servers": servers}, lsp={"rust": {"command": ["rust-analyzer"], "extensions": [".rs"]}}) as l:
+        t, s = l.t, l.t.screen
+        t.wait("MCP ●1 ✗1", 20)
+        t.send("/mcp\r")
+        t.wait("Demo Tools")
+        assert "● failed" in s.text() and "/no/such/program" in s.text() and "○ disabled" in s.text(), s.text()
+        t.send("demo\r")
+        t.wait("○ disabled")
+        t.wait(lambda: "●1" not in s.lines()[0], 5, "the badge")
+        t.send(" ")
+        t.wait("● connected")
+        t.send("\x15two\r")
+        t.wait("MCP ●2 ✗1")
+        t.wait("● connected")
+        t.send("\x1b")
+        closed(t)
+        t.send("/lsp\r")
+        t.wait("rust-analyzer  .rs")
+        t.wait("○ not running")
+        t.send("\x1b")
+        closed(t)
+        t.send("/status\r")
+        t.wait("2 connected, 1 failed")
+        t.wait("1 configured, none running")
+        t.wait("0 added, ")
+        text = s.text()
+        assert f"pid {l.server} " in text and "http://127.0.0.1:" in text and "fake/echo" in text and "fake" in text, text
+        one_clear(t)
+
+
 for test in (live, live_reply, no_clears, editing, resizing, streaming, flood, scrolling, stopping,
              permissions, failures, hostile, server_dies, no_orphans, model_picker, session_picker,
              markdown, diffs, hotkeys, forms, resync, small_windows, live_work, highlighting, tables,
-             swarm, agents, mentions, connecting, credits, live_swarm):
+             swarm, agents, mentions, connecting, credits, live_swarm, mcp, lsp, status, live_setup):
     if len(sys.argv) < 4 or test.__name__ in sys.argv[3:]:
         check(test)
 print(f"{sum(results)} of {len(results)} terminal checks passed")
