@@ -5,11 +5,11 @@ use crate::app::{App, Conn};
 use crate::ask;
 use crate::ffi;
 use crate::input;
-use crate::orbit;
-use crate::rows::Row;
+use crate::rows::{clip, Row};
+use crate::scene::{self, Home, Stage};
 use crate::services::State;
 use crate::theme;
-use crate::viewport;
+use crate::workbench;
 
 const MAX_INPUT_ROWS: usize = 6;
 const PROMPT_X: usize = 3;
@@ -29,10 +29,18 @@ pub fn input_width(cols: usize) -> usize {
     if cols > PROMPT_X + 2 { cols - PROMPT_X - 1 } else { 1 }
 }
 
+pub fn composer_width(app: &App) -> usize {
+    input_width(if app.stage_home() { Home::new(app.cols, app.rows).width } else { chat_cols(app) })
+}
+
+fn chat_cols(app: &App) -> usize {
+    if app.bench.split(app.cols, app.rows) { workbench::chat_cols(app.cols) } else { app.cols }
+}
+
 /// card is the height that a waiting question would like.
 pub fn rows(rows: usize, input_lines: usize, card: usize) -> Rows {
     let rules = rows >= 9;
-    let fixed = if rules { 4 } else { 2 };
+    let fixed = if rules { 5 } else { 2 };
     let room = if rows > fixed + 1 { rows - fixed - 1 } else { 1 };
     let mut input_h = if input_lines > MAX_INPUT_ROWS { MAX_INPUT_ROWS } else { input_lines };
     if input_h > room {
@@ -45,42 +53,105 @@ pub fn rows(rows: usize, input_lines: usize, card: usize) -> Rows {
     let card_h = if card > most { most } else { card };
     let body_h = free - card_h;
     let card = body + body_h;
-    Rows { body, body_h, card, card_h, input: card + card_h + if rules { 1 } else { 0 }, input_h, rules }
+    let input = if rows <= 2 { rows.saturating_sub(1) } else { card + card_h + if rules { 1 } else { 0 } };
+    Rows { body, body_h, card, card_h, input, input_h, rules }
 }
 
-pub fn draw(app: &mut App, now: i64) {
+pub fn draw(app: &mut App, now: i64) -> Option<(usize, usize)> {
     let cols = app.cols;
-    let lines = app.input.lines(input_width(cols));
-    let (card, focus, typing) = question(app, if cols > 4 { cols - 4 } else { 1 });
-    let r = rows(app.rows, lines.len(), card.len());
-    app.view.resize(cols, r.body_h);
+    let h = Home::new(cols, app.rows);
+    let ms = now - app.scene.since;
     ffi::screen_clear(theme::BG);
-
-    header(app, now);
-    if r.rules {
-        rule(1, cols);
-        rule(r.input - 1, cols);
+    if app.scene.stage == Stage::Intro {
+        if ms >= scene::INTRO_MS - 40 {
+            h.art(0);
+            return home(app, &h, 0, true);
+        }
+        h.intro(cols, app.rows, ms);
+        if ms < 2020 {
+            return None;
+        }
+        let lift = scene::mix(5, 0, scene::ease(ms - 2020, 580)) as usize;
+        home(app, &h, lift, ms > 2420);
+        return None;
     }
-    if app.view.is_empty() {
-        empty(app, &r, now);
-    } else {
-        app.view.draw(r.body, now);
+    if app.scene.stage == Stage::Home {
+        h.art(app.scene.angle);
+        return home(app, &h, 0, true);
     }
-    menu(app, &r);
-    app.mentions.draw(cols, r.body + r.body_h, r.body_h);
-    let mut cursor = composer(app, &r, &lines);
+    let pane = chat_cols(app);
+    let spine = app.bench.x(cols, app.rows, now);
+    let focused = app.bench.focused && !app.questioning();
+    let only_bench = focused && pane == cols && cols < workbench::SPLIT_COLS;
+    let lines = app.input.lines(input_width(pane));
+    let (card, focus, typing) = question(app, pane.saturating_sub(4).max(1));
+    let r = rows(app.rows, lines.len(), card.len());
+    let entering = app.scene.stage == Stage::Entering && !only_bench;
+    let progress = scene::ease(ms, scene::CHAT_MS);
+    let animated = if app.scene.reduced { 0 } else { now };
+    let mut x = 0;
+    let mut w = pane;
+    let mut y = r.input;
+    if entering && r.card_h == 0 {
+        x = scene::mix(h.x as i32, 0, progress) as usize;
+        w = scene::mix(h.width.min(pane) as i32, pane as i32, progress) as usize;
+        y = scene::mix(home_input(app.rows, &h, r.input_h) as i32, r.input as i32, progress) as usize;
+    }
+    let reveal = !entering || progress >= scene::CHAT_REVEAL || r.card_h > 0;
+    if entering && !reveal {
+        h.collapse(app.scene.angle, progress, app.rows, false);
+    }
+    if reveal {
+        header(app, cols);
+        if r.rules {
+            engraved(app, animated, cols, spine, focused);
+            if entering {
+                h.collapse(app.scene.angle, progress, app.rows, true);
+            }
+        }
+        if !only_bench {
+            let height = if entering && r.card_h == 0 { r.body_h.min(y.saturating_sub(r.body + 1)) } else { r.body_h };
+            app.view.resize(pane, height, pane < cols);
+            app.view.draw(r.body, animated);
+        }
+    }
+    let menu_end = if entering { y.saturating_sub(1) } else { r.body + r.body_h };
+    let mut cursor = None;
+    if !only_bench {
+        if !focused {
+            menu(app, x, w, menu_end, menu_end.saturating_sub(r.body));
+            app.mentions.draw(pane, menu_end, menu_end.saturating_sub(r.body));
+        }
+        let visible = if entering { app.input.lines(input_width(w)) } else { lines };
+        cursor = composer(app, &visible, x, y, w, r.input_h, r.rules, !focused);
+    }
     if r.card_h > 0 {
         let dropped = if focus + 2 >= r.card_h && card.len() > r.card_h && r.card_h > 2 { focus + 3 - r.card_h } else { 0 };
         let shown = ask::fit(card, focus, r.card_h);
         for (i, row) in shown.iter().enumerate() {
             ffi::put(0, r.card + i, "▌", theme::GOLD, theme::BG, theme::BOLD, 1);
-            row.draw("", 2, r.card + i, if cols > 3 { cols - 3 } else { 1 });
+            row.draw("", 2, r.card + i, pane.saturating_sub(3).max(1));
         }
         if let Some(x) = typing {
-            cursor = Some((if x + 2 < cols { x + 2 } else { cols - 1 }, r.card + focus - dropped));
+            cursor = Some(((x + 2).min(pane.saturating_sub(1)), r.card + focus - dropped));
         } else if app.asks.is_empty() {
             cursor = None;
         }
+    }
+    if spine < cols || only_bench {
+        let end = app.rows.saturating_sub(1);
+        let start = if only_bench { 0 } else { spine + 1 };
+        let w = cols - start;
+        let target = if only_bench { w } else { cols.saturating_sub(workbench::chat_cols(cols) + 1) };
+        let clear = " ".repeat(w);
+        for y in 2..end {
+            ffi::put(start, y, &clear, 0, theme::BG, theme::PLAIN, w);
+        }
+        if spine < cols {
+            draw_spine(app, spine, end, animated, focused);
+        }
+        app.bench.draw(start, w, target, end, animated, focused, &app.view, &app.swarm, &app.mcp,
+            &app.session, &app.model, &app.agent, (app.tokens_in, app.tokens_out, app.cost));
     }
     // A small window gives a box all but the header and the status.
     let (y, room) = if r.body_h + r.card_h >= 8 { (r.body, r.body_h + r.card_h) } else { (1, if app.rows > 2 { app.rows - 2 } else { 0 }) };
@@ -90,8 +161,85 @@ pub fn draw(app: &mut App, now: i64) {
     if let Some(k) = &app.keybox {
         cursor = k.draw(cols, y, room);
     }
-    status(app, now);
-    ffi::present(cursor);
+    status(app, now, focused, only_bench, entering, spine < cols || only_bench);
+    cursor
+}
+
+fn home_input(rows: usize, h: &Home, input_h: usize) -> usize {
+    (h.y + h.mark_h + 4).min(rows.saturating_sub(input_h + if rows >= 9 { 2 } else { 0 }))
+}
+
+fn home(app: &mut App, h: &Home, lift: usize, overlays: bool) -> Option<(usize, usize)> {
+    let cols = app.cols;
+    let rows = app.rows;
+    let lines = app.input.lines(input_width(h.width));
+    let n = lines.len().min(MAX_INPUT_ROWS).min(rows.saturating_sub(6).max(1));
+    let y = home_input(rows, h, n) + lift;
+    let framed = rows >= 9 && h.width >= 7;
+    if rows >= 10 {
+        let (state, color) = match app.conn {
+            Conn::Live => ("● live", theme::GREEN),
+            Conn::Connecting => ("○ starting", theme::DIM),
+            Conn::Reconnecting => ("○ reconnecting", theme::DIM),
+            Conn::Offline => ("○ offline", theme::RED),
+        };
+        let path = home_path(&app.folder, &app.user_home);
+        let mut meta = format!("  ·  {}", path);
+        for part in [app.model.as_str(), app.agent.as_str()] {
+            if !part.is_empty() {
+                meta.push_str("  ·  ");
+                meta.push_str(part);
+            }
+        }
+        let meta_y = y.saturating_sub(2);
+        ffi::put(h.x, meta_y, &" ".repeat(h.width), 0, theme::BG, theme::PLAIN, h.width);
+        let n = ffi::put(h.x, meta_y, state, color, theme::BG, theme::PLAIN, h.width);
+        let room = h.width.saturating_sub(n);
+        ffi::put(h.x + n, meta_y, &clip(&meta, room), theme::DIM, theme::BG, theme::PLAIN, room);
+    }
+    let mut cursor = composer(app, &lines, h.x, y, h.width, n, framed, true);
+    let keys_y = (y + n + if framed { 2 } else { 0 }).min(rows.saturating_sub(1));
+    let commands = app.input.matches(false).len();
+    if rows >= 10 && keys_y > y + n - 1 && (commands == 0 || !overlays) {
+        ffi::put(h.x, keys_y, "Enter send   / commands   @ files", theme::DIM, theme::BG, theme::PLAIN, h.width);
+    }
+    if !overlays {
+        return None;
+    }
+    let room = rows.saturating_sub(keys_y + 1);
+    if app.mentions.open() {
+        if room >= 4 {
+            app.mentions.draw(h.x + h.width, rows, room);
+        } else {
+            let end = y.saturating_sub(1);
+            app.mentions.draw(h.x + h.width, end, end.saturating_sub(2));
+        }
+    } else if keys_y > y + n {
+        let shown = commands.min(rows.saturating_sub(keys_y));
+        menu(app, h.x, cols - h.x, keys_y + shown, shown);
+    } else if commands > 0 {
+        menu(app, h.x, cols - h.x, y.saturating_sub(1), y.saturating_sub(3));
+    }
+    if let Some(m) = &mut app.modal {
+        cursor = m.draw(cols, 1, rows.saturating_sub(2));
+    }
+    if let Some(k) = &app.keybox {
+        cursor = k.draw(cols, 1, rows.saturating_sub(2));
+    }
+    cursor
+}
+
+fn home_path(path: &str, home: &str) -> String {
+    let path = path.trim_end_matches('/');
+    if !home.is_empty() {
+        if let Some(tail) = path.strip_prefix(home.trim_end_matches('/')) {
+            if tail.is_empty() || tail.starts_with('/') {
+                return format!("~{}", tail);
+            }
+        }
+    }
+    let at = path.rmatch_indices('/').nth(1).map_or(0, |(i, _)| if i > 0 { i + 1 } else { 0 });
+    if path.is_empty() { String::from(".") } else { path[at..].to_string() }
 }
 
 /// The card for whatever waits for an answer, the row that must stay in view and
@@ -106,8 +254,37 @@ fn question(app: &App, width: usize) -> (Vec<Row>, usize, Option<usize>) {
     }
 }
 
-fn rule(y: usize, cols: usize) {
-    ffi::put(0, y, &"─".repeat(cols), theme::RULE, theme::BG, theme::PLAIN, cols);
+fn engraved(app: &App, now: i64, cols: usize, spine: usize, focused: bool) {
+    ffi::put(0, 1, &"─".repeat(cols), theme::BRASS, theme::BG, theme::PLAIN, cols);
+    ffi::emblem(0, 1, cols.min(scene::EMBLEM_COLS), false);
+    if spine < cols {
+        ffi::put(spine, 1, "┬", if focused { theme::GOLD } else { theme::BRASS }, theme::BG, theme::PLAIN, 1);
+    }
+    if app.working() && !app.scene.reduced && cols > 8 {
+        let p = comet(app, spine, cols, now);
+        let end = (p + 1).min(spine);
+        let start = p.saturating_sub(4);
+        ffi::emblem(start, 1, end.saturating_sub(start), true);
+    }
+}
+
+fn comet(app: &App, spine: usize, cols: usize, now: i64) -> usize {
+    let down = if spine < cols { app.rows.saturating_sub(3) } else { 0 };
+    (now / 34) as usize % (spine + down + 5)
+}
+
+fn draw_spine(app: &App, x: usize, end: usize, now: i64, focused: bool) {
+    let bright = if focused { theme::GOLD } else { theme::SHADOW };
+    let p = comet(app, x, app.cols, now);
+    let moving = app.working() && !app.scene.reduced;
+    for y in 2..end {
+        let at = x + y - 2;
+        if moving && at <= p && p - at < 5 {
+            ffi::comet_cell(x, y, p - at);
+        } else {
+            ffi::put(x, y, "│", bright, theme::BG, theme::PLAIN, 1);
+        }
+    }
 }
 
 /// Text that ends at the right edge, if it fits after column from.
@@ -118,88 +295,109 @@ fn right(y: usize, from: usize, cols: usize, s: &str, color: u32) {
     }
 }
 
-fn header(app: &App, now: i64) {
-    let cols = app.cols;
-    let mut x = 1;
-    x += ffi::put(x, 0, "MilkMan", theme::GOLD, theme::BG, theme::BOLD, cols) + 2;
+fn header(app: &App, cols: usize) {
+    let mut x: usize = 1;
+    x += ffi::put(x, 0, "MilkMan", theme::GOLD, theme::BG, theme::BOLD, cols.saturating_sub(x)) + 2;
     let (label, color) = match app.conn {
         Conn::Live => ("● LIVE", theme::GREEN),
-        Conn::Connecting => (if now / 400 % 2 == 0 { "● CONNECTING" } else { "○ CONNECTING" }, theme::GOLD),
-        Conn::Reconnecting => (if now / 400 % 2 == 0 { "● RECONNECTING" } else { "○ RECONNECTING" }, theme::GOLD),
+        Conn::Connecting => ("○ CONNECTING", theme::GOLD),
+        Conn::Reconnecting => ("○ RECONNECTING", theme::GOLD),
         Conn::Offline => ("○ OFFLINE", theme::RED),
     };
-    x += ffi::put(x, 0, label, color, theme::BG, theme::BOLD, cols) + 2;
+    x += ffi::put(x, 0, label, color, theme::BG, theme::BOLD, cols.saturating_sub(x)) + 2;
     if !app.model.is_empty() {
-        x += ffi::put(x, 0, &app.model, theme::VIOLET, theme::BG, theme::PLAIN, cols) + 2;
+        x += ffi::put(x, 0, &app.model, theme::VIOLET, theme::BG, theme::PLAIN, cols.saturating_sub(x).min((cols / 3).max(14))) + 2;
     }
     if !app.agent.is_empty() || app.in_subagent() {
         let name = if app.agent.is_empty() { "subagent" } else { app.agent.as_str() };
         let shown = if app.in_subagent() { format!("↳ {}", name) } else { name.to_string() };
-        x += ffi::put(x, 0, &shown, if app.in_subagent() { theme::GOLD } else { theme::DIM }, theme::BG, theme::PLAIN, cols) + 2;
+        x += ffi::put(x, 0, &shown, if app.in_subagent() { theme::GOLD } else { theme::DIM }, theme::BG, theme::PLAIN, cols.saturating_sub(x).min(18)) + 2;
     }
     let working = app.swarm.running();
     if working > 0 {
         x += ffi::put(x, 0, "◆ ", theme::VIOLET, theme::BG, theme::BOLD, cols);
         let text = if working == 1 { String::from("1 agent") } else { format!("{} agents", working) };
-        x += ffi::put(x, 0, &text, theme::GOLD, theme::BG, theme::BOLD, cols) + 2;
+        x += ffi::put(x, 0, &text, theme::GOLD, theme::BG, theme::BOLD, cols.saturating_sub(x)) + 2;
     }
     let (up, bad, auth) = (app.mcp.count(State::Connected), app.mcp.count(State::Failed), app.mcp.count(State::NeedsAuth));
     if up + bad + auth > 0 {
         x += ffi::put(x, 0, "MCP", theme::DIM, theme::BG, theme::PLAIN, cols);
         for (n, mark, color) in [(up, "●", theme::GREEN), (bad, "✗", theme::RED), (auth, "!", theme::GOLD)] {
-            if n > 0 {
+            if n > 0 && x + 2 < cols {
                 x += ffi::put(x, 0, &format!(" {}{}", mark, n), color, theme::BG, theme::BOLD, cols);
             }
         }
         x += 2;
     }
-    if !app.session.is_empty() {
-        right(0, x, cols, &app.session, theme::DIM);
+    if !app.session.is_empty() && x + 5 < cols {
+        let id = app.session.strip_prefix("ses_").unwrap_or(app.session.as_str());
+        let at = id.char_indices().rev().nth(5).map_or(0, |(i, _)| i);
+        let short = format!("#{}", &id[at..]);
+        let title = app.swarm.title_of(&app.session);
+        let label = if title.is_empty() || title.starts_with("New session") { short } else { title.to_string() };
+        right(0, x, cols, &clip(&label, (cols - x - 2).min(32)), theme::DIM);
     }
-}
-
-fn empty(app: &App, r: &Rows, now: i64) {
-    let cols = app.cols;
-    if r.body_h < orbit::H + 3 || cols < orbit::W + 2 {
-        return;
-    }
-    let y = r.body + (r.body_h - orbit::H - 2) / 2;
-    orbit::draw((cols - orbit::W) / 2, y, now);
-    let hint = "Ask for anything. Type / for commands.";
-    let w = ffi::text_width(hint);
-    ffi::put((cols - w) / 2, y + orbit::H + 1, hint, theme::DIM, theme::BG, theme::PLAIN, w);
 }
 
 /// Slash commands that match, just above the composer.
-fn menu(app: &App, r: &Rows) {
+fn menu(app: &App, x: usize, w: usize, bottom: usize, room: usize) {
     let found = app.input.matches(!app.asks.is_empty());
-    let n = if found.len() > r.body_h { r.body_h } else { found.len() };
-    let y = r.body + r.body_h - n;
+    let n = found.len().min(room);
+    let first = app.input.chosen().unwrap_or(0).saturating_sub(n.saturating_sub(1));
+    let y = bottom - n;
+    let w = w.min(found.iter().map(|i| 16 + ffi::text_width(input::COMMANDS[*i].about)).max().unwrap_or(0));
     let mut i = 0;
     while i < n {
-        let c = &input::COMMANDS[found[i]];
-        let on = app.input.chosen() == Some(i);
-        ffi::put(0, y + i, &" ".repeat(app.cols), theme::TEXT, theme::PANEL, theme::PLAIN, app.cols);
-        ffi::put(1, y + i, if on { ">" } else { " " }, theme::GOLD, theme::PANEL, theme::BOLD, 1);
-        ffi::put(3, y + i, c.name, theme::GOLD, theme::PANEL, theme::BOLD, 12);
-        ffi::put(15, y + i, c.about, theme::DIM, theme::PANEL, theme::PLAIN, app.cols);
+        let c = &input::COMMANDS[found[first + i]];
+        let on = app.input.chosen() == Some(first + i);
+        ffi::put(x, y + i, &" ".repeat(w), theme::TEXT, theme::PANEL, theme::PLAIN, w);
+        ffi::put(x + 1, y + i, if on { ">" } else { " " }, theme::GOLD, theme::PANEL, theme::BOLD, w.saturating_sub(1).min(1));
+        ffi::put(x + 3, y + i, c.name, theme::GOLD, theme::PANEL, theme::BOLD, w.saturating_sub(3).min(12));
+        let room = w.saturating_sub(15);
+        let shown = clip(c.about, room);
+        let shown = if shown.ends_with('…') {
+            shown.rfind(' ').map_or(shown.clone(), |at| format!("{}…", &shown[..at]))
+        } else { shown };
+        ffi::put(x + 15, y + i, &shown, theme::DIM, theme::PANEL, theme::PLAIN, room);
         i += 1;
     }
 }
 
-fn composer(app: &App, r: &Rows, lines: &[(usize, usize)]) -> Option<(usize, usize)> {
+fn composer(app: &App, lines: &[(usize, usize)], x: usize, y: usize, w: usize, h: usize, framed: bool, focused: bool) -> Option<(usize, usize)> {
+    if w == 0 || h == 0 || y >= app.rows {
+        return None;
+    }
     let (row, col) = app.input.position(lines);
-    let first = if row >= r.input_h { row + 1 - r.input_h } else { 0 };
-    let width = input_width(app.cols) + 1;
-    ffi::put(1, r.input, ">", theme::GOLD, theme::BG, theme::BOLD, 1);
+    let first = (row + 1).saturating_sub(h);
+    let edge = if focused { theme::BRASS } else { theme::SHADOW };
+    let bg = if framed { theme::PROMPT_BG } else { theme::BG };
+    let start = if w >= 7 { PROMPT_X } else { 0 };
+    if framed && w >= 7 && y > 0 {
+        let bar = "─".repeat(w - 2);
+        ffi::put(x, y - 1, &format!("╭{}╮", bar), edge, theme::BG, theme::PLAIN, w);
+        if focused {
+            ffi::put(x, y - 1, "╭──", theme::GOLD, theme::BG, theme::PLAIN, 3);
+        }
+        ffi::put(x, y + h, &format!("╰{}╯", bar), theme::SHADOW, theme::BG, theme::PLAIN, w);
+    }
     let mut i = 0;
-    while i < r.input_h && first + i < lines.len() {
+    while i < h && first + i < lines.len() {
+        if framed && w >= 7 {
+            ffi::put(x, y + i, &" ".repeat(w), theme::TEXT, bg, theme::PLAIN, w);
+            ffi::put(x, y + i, "│", edge, theme::BG, theme::PLAIN, 1);
+            ffi::put(x + w - 1, y + i, "│", theme::SHADOW, theme::BG, theme::PLAIN, 1);
+        }
+        if i == 0 && start > 0 {
+            ffi::put(x + 1, y, ">", theme::GOLD, bg, theme::BOLD, 1);
+        }
         let (from, to) = lines[first + i];
-        ffi::put(PROMPT_X, r.input + i, &app.input.text[from..to], theme::TEXT, theme::BG, theme::PLAIN, width);
+        ffi::put(x + start, y + i, &app.input.text[from..to], theme::TEXT, bg, theme::PLAIN, input_width(w));
+        if framed && app.input.text.is_empty() {
+            ffi::put(x + start, y, "Ask for anything", theme::DIM, bg, theme::PLAIN, input_width(w));
+        }
         i += 1;
     }
-    let x = PROMPT_X + col;
-    Some((if x < app.cols { x } else { app.cols - 1 }, r.input + row - first))
+    if focused { Some((x + (start + col).min(w - 1), y + row - first)) } else { None }
 }
 
 pub fn money(micros: i64) -> String {
@@ -217,7 +415,7 @@ pub fn count(n: i64) -> String {
     }
 }
 
-fn status(app: &App, now: i64) {
+fn status(app: &App, now: i64, focused: bool, only_bench: bool, entering: bool, workbench: bool) {
     let cols = app.cols;
     if app.rows < 3 {
         return;
@@ -229,15 +427,26 @@ fn status(app: &App, now: i64) {
     } else if !app.forms.is_empty() {
         x += ffi::put(x, y, "waiting for your answer", theme::GOLD, theme::BG, theme::BOLD, cols);
     } else if app.busy {
-        x += ffi::put(x, y, viewport::spinner(now), theme::VIOLET, theme::BG, theme::BOLD, 1) + 1;
         let word = if app.stopping { "stopping" } else { "working" };
-        let text = format!("{} {}s", word, (now - app.busy_since) / 1000);
-        x += ffi::put(x, y, &text, theme::VIOLET, theme::BG, theme::PLAIN, cols);
+        let elapsed = (now - app.busy_since).max(0) / 1000;
+        x += ffi::put(x, y, &format!("{} {}s", word, elapsed), theme::VIOLET, theme::BG, theme::PLAIN, cols);
+    } else if entering {
+        x += ffi::put(x, y, "opening chat", theme::DIM, theme::BG, theme::PLAIN, cols);
     } else {
         x += ffi::put(x, y, "ready", theme::DIM, theme::BG, theme::PLAIN, cols);
     }
+    if app.questioning() || app.modal.is_some() || app.keybox.is_some() {
+        return;
+    }
+    if focused {
+        let label = if only_bench { "WORKBENCH" } else { "WORKBENCH FOCUS" };
+        x += 3;
+        x += ffi::put(x, y, label, theme::GOLD, theme::BG, theme::BOLD, cols);
+        right(y, x, cols, "↑↓ select  Enter open  PgUp/PgDn diff  Esc chat", theme::DIM);
+        return;
+    }
     x += 3;
-    if app.tokens_in + app.tokens_out > 0 && x < cols {
+    if !workbench && (app.tokens_in != 0 || app.tokens_out != 0 || app.cost != 0) && x < cols {
         let used = format!("{} in  {} out  {}", count(app.tokens_in), count(app.tokens_out), money(app.cost));
         x += ffi::put(x, y, &used, theme::DIM, theme::BG, theme::PLAIN, cols) + 3;
     }
@@ -246,12 +455,16 @@ fn status(app: &App, now: i64) {
         None => {
             let keys = if app.in_subagent() {
                 "Esc back to the main session  Ctrl-G swarm"
+            } else if app.mentions.open() || !app.input.matches(false).is_empty() {
+                "Tab complete  Enter choose"
+            } else if app.bench.split(cols, app.rows) {
+                "Enter send  PgUp scroll  Tab workbench  Ctrl-T close"
             } else if app.busy && app.swarm.running() > 0 {
                 "Ctrl-G swarm  PgUp scroll  Ctrl-C stop"
             } else if app.busy {
                 "PgUp scroll  Ctrl-C stop"
             } else {
-                "Enter send  Alt-Enter new line  PgUp scroll  Ctrl-C quit"
+                "Enter send  Alt-Enter new line  PgUp scroll  Ctrl-T workbench"
             };
             right(y, x, cols, keys, theme::DIM);
         }

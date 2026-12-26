@@ -1,0 +1,355 @@
+use crate::ffi;
+use crate::keys::Key;
+use crate::layout::{count, money};
+use crate::modal::Item;
+use crate::rows::{clip, Row};
+use crate::scene;
+use crate::services::Mcp;
+use crate::subagent::Swarm;
+use crate::theme;
+use crate::viewport::{spinner, Edit, Viewport};
+
+pub const SPLIT_COLS: usize = 104;
+const AUTO_COLS: usize = 116;
+const SLIDE_MS: i64 = 200;
+const EMERALD: u32 = 0x81d0a7;
+const SAPPHIRE: u32 = 0x8fb8ed;
+
+#[derive(Clone, PartialEq)]
+enum Target {
+    File(String),
+    Agent(String),
+    Server(String),
+}
+
+pub enum Act {
+    Stay,
+    Return(Key),
+    Visit(String),
+    Mcp(String),
+}
+
+pub struct Bench {
+    pub enabled: bool,
+    pub focused: bool,
+    picked: bool,
+    auto: bool,
+    slide_at: i64,
+    slide_in: bool,
+    rev: usize,
+    edits: Vec<Edit>,
+    selected: Option<Target>,
+    pinned: bool,
+    file: String,
+    expanded: bool,
+    diff: Vec<Row>,
+    diff_width: usize,
+    diff_rev: usize,
+    diff_file: String,
+    diff_expanded: bool,
+    scroll: usize,
+    page: usize,
+}
+
+impl Bench {
+    pub fn new() -> Bench {
+        Bench {
+            enabled: false, focused: false, picked: false, auto: false, slide_at: 0, slide_in: false,
+            rev: 0, edits: Vec::new(), selected: None, pinned: false, file: String::new(), expanded: false,
+            diff: Vec::new(), diff_width: 0, diff_rev: 0, diff_file: String::new(), diff_expanded: false, scroll: 0, page: 1,
+        }
+    }
+
+    pub fn reset(&mut self, layout: bool) {
+        if layout {
+            self.enabled = false;
+            self.slide_at = 0;
+        }
+        self.focused = false;
+        self.selected = None;
+        self.pinned = false;
+        self.file.clear();
+        self.expanded = false;
+        self.scroll = 0;
+    }
+
+    pub fn split(&self, cols: usize, rows: usize) -> bool {
+        self.enabled && cols >= SPLIT_COLS && rows >= 9
+    }
+
+    pub fn can_tab(&self, cols: usize, rows: usize) -> bool {
+        self.focused || self.split(cols, rows) || self.enabled && cols < SPLIT_COLS
+    }
+
+    pub fn choose(&mut self, on: bool, cols: usize, now: i64, reduced: bool) {
+        self.picked = true;
+        self.set(on, cols, now, reduced);
+    }
+
+    fn set(&mut self, on: bool, cols: usize, now: i64, reduced: bool) {
+        if cols >= SPLIT_COLS && on != self.enabled && !reduced {
+            self.slide_at = now;
+            self.slide_in = on;
+        }
+        self.enabled = on;
+        if !on || cols < SPLIT_COLS {
+            self.focused = on;
+        }
+    }
+
+    pub fn toggle(&mut self, cols: usize, now: i64, reduced: bool) {
+        let on = if cols < SPLIT_COLS { !self.focused } else { !self.enabled };
+        self.choose(on, cols, now, reduced);
+    }
+
+    pub fn moving(&self) -> bool {
+        self.slide_at > 0
+    }
+
+    pub fn x(&self, cols: usize, rows: usize, now: i64) -> usize {
+        let split = chat_cols(cols);
+        if self.slide_at > 0 && now - self.slide_at <= SLIDE_MS && cols >= SPLIT_COLS && rows >= 9 {
+            let p = scene::ease(now - self.slide_at, SLIDE_MS);
+            if self.slide_in { scene::mix(cols as i32, split as i32, p) as usize }
+            else { scene::mix(split as i32, cols as i32, p) as usize }
+        } else if self.split(cols, rows) {
+            split
+        } else {
+            cols
+        }
+    }
+
+    pub fn refresh(&mut self, view: &Viewport, folder: &str, swarm: &Swarm, cols: usize, now: i64, reduced: bool) {
+        if cols < SPLIT_COLS || now - self.slide_at >= SLIDE_MS {
+            self.slide_at = 0;
+        }
+        if self.rev != view.edit_rev {
+            self.edits = view.edits(folder);
+            self.rev = view.edit_rev;
+            if !self.edits.iter().any(|e| e.path == self.file) && !self.file.is_empty() {
+                self.pinned = false;
+                self.expanded = false;
+                self.selected = None;
+            }
+            if !self.pinned {
+                let newest = self.edits.first().map_or("", |e| e.path.as_str());
+                if self.file != newest {
+                    self.file = newest.to_string();
+                    self.scroll = 0;
+                    self.selected = if newest.is_empty() { None } else { Some(Target::File(newest.to_string())) };
+                }
+            }
+        }
+        if !self.picked && !self.auto && cols >= AUTO_COLS && (!self.edits.is_empty() && !view.is_empty() || swarm.running() > 0) {
+            self.auto = true;
+            self.set(true, cols, now, reduced);
+        }
+    }
+
+    fn targets(&self, agents: &[Item], mcp: &[Item]) -> Vec<Target> {
+        let mut targets = Vec::new();
+        for e in self.edits.iter() {
+            targets.push(Target::File(e.path.clone()));
+        }
+        for a in agents.iter() {
+            targets.push(Target::Agent(a.value.clone()));
+        }
+        for s in mcp.iter() {
+            targets.push(Target::Server(s.value.clone()));
+        }
+        targets
+    }
+
+    pub fn key(&mut self, key: Key, swarm: &Swarm, mcp: &Mcp, session: &str) -> Act {
+        match key {
+            Key::Esc | Key::Tab => self.focused = false,
+            Key::Up | Key::Down if self.expanded => {
+                let top = self.scroll.min(self.max_scroll());
+                self.scroll = if let Key::Up = key { top.saturating_sub(1) } else { (top + 1).min(self.max_scroll()) };
+            }
+            Key::Up | Key::Down => {
+                let agents = agents(swarm, session);
+                let targets = self.targets(&agents, &mcp.items());
+                let at = targets.iter().position(|t| Some(t) == self.selected.as_ref());
+                let next = at.map_or(0, |i| if let Key::Up = key { i.saturating_sub(1) } else { (i + 1).min(targets.len().saturating_sub(1)) });
+                self.selected = targets.get(next).cloned();
+                if let Some(Target::File(path)) = &self.selected {
+                    if path != &self.file {
+                        self.file = path.clone();
+                        self.scroll = 0;
+                    }
+                }
+                self.pinned = self.selected.is_some();
+            }
+            Key::Enter => match &self.selected {
+                Some(Target::File(_)) => self.expanded = !self.expanded,
+                Some(Target::Agent(id)) => return Act::Visit(id.clone()),
+                Some(Target::Server(id)) => return Act::Mcp(id.clone()),
+                None => {}
+            },
+            Key::PageUp => self.scroll = self.scroll.min(self.max_scroll()).saturating_sub(self.page),
+            Key::PageDown => self.scroll = self.scroll.saturating_add(self.page).min(self.max_scroll()),
+            Key::Home => self.scroll = 0,
+            Key::End => self.scroll = usize::MAX,
+            Key::Char(_) | Key::Paste(_) | Key::Newline => {
+                self.focused = false;
+                return Act::Return(key);
+            }
+            Key::Interrupt | Key::Eof | Key::Swarm => return Act::Return(key),
+            _ => {}
+        }
+        Act::Stay
+    }
+
+    fn max_scroll(&self) -> usize {
+        self.diff.len().saturating_sub(self.page + 1)
+    }
+
+    pub fn draw(&mut self, x: usize, w: usize, target_w: usize, end: usize, now: i64, focus: bool, view: &Viewport,
+        swarm: &Swarm, mcp: &Mcp, session: &str, model: &str, agent: &str, usage: (i64, i64, i64)) {
+        if w < 4 || end < 4 {
+            return;
+        }
+        let x = x + 1;
+        let w = w - 2;
+        let agents = agents(swarm, session);
+        let servers = mcp.items();
+        let edit = self.edits.iter().find(|e| e.path == self.file);
+        let width = target_w.saturating_sub(2).max(1);
+        if self.diff_width != width || self.diff_rev != self.rev || self.diff_file != self.file || self.diff_expanded != self.expanded {
+            self.diff = edit.map_or(Vec::new(), |e| view.diff_rows(e, width, self.expanded));
+            self.diff_width = width;
+            self.diff_rev = self.rev;
+            self.diff_file = self.file.clone();
+            self.diff_expanded = self.expanded;
+        }
+        let mut y = 2;
+        if !self.expanded || edit.is_none() {
+            let selected_edit = |path: &str| self.selected.as_ref().map_or(false, |s| matches!(s, Target::File(p) if p == path));
+            let n = self.edits.len();
+            let edits = n.max(1).min(((end - 3) / 5).clamp(1, 6));
+            let room = end.saturating_sub(y + edits + 2);
+            let agents_h = if agents.is_empty() || room < 7 { 0 } else { 1 + agents.len().min((room / 5).clamp(1, 4)) };
+            let mcp_h = if servers.is_empty() || room < agents_h + 6 { 0 } else { 1 + servers.len().min(((room - agents_h) / 5).clamp(1, 3)) };
+            let (input, output, cost) = usage;
+            let used = input != 0 || output != 0 || cost != 0;
+            let session_h = if room < agents_h + mcp_h + 6 { 0 } else if used { 3 } else { 2 };
+            title(x, y, w, &format!("EDITS {}", n), EMERALD, "");
+            y += 1;
+            if n == 0 {
+                put(x + 1, y, w - 1, "Edits appear as tools change files.", theme::DIM, theme::BG, theme::PLAIN);
+            } else {
+                let selected = self.edits.iter().position(|e| selected_edit(&e.path)).unwrap_or(0);
+                let first = selected.saturating_sub(edits - 1);
+                for (i, e) in self.edits[first..].iter().take(edits).enumerate() {
+                    let changes = format!("+{} -{}", e.plus, e.minus);
+                    let mark = if e.running { spinner(now) } else if first + i == 0 { "◆" } else { "·" };
+                    item(x, y + i, w, mark, &e.path, &changes, if first + i == 0 { EMERALD } else { theme::DIM }, selected_edit(&e.path) && focus);
+                }
+            }
+            y += edits;
+            let shelves = agents_h + mcp_h + session_h;
+            let sections = (agents_h > 0) as usize + (mcp_h > 0) as usize + (session_h > 0) as usize;
+            let gap = if room.saturating_sub(shelves) >= 10 { 1 } else { 0 };
+            let diff_start = y + gap;
+            let limit = end.saturating_sub(shelves + sections * gap);
+            let diff_end = if edit.is_some() { limit.min(diff_start + self.diff.len().max(1) + 1) } else { y };
+            let mut footer = diff_end;
+            if agents_h > 0 {
+                footer += gap;
+                title(x, footer, w, &format!("AGENTS {}", swarm.count()), theme::VIOLET, "");
+                self.items(x, footer + 1, w, &agents, agents_h - 1, true, focus);
+                footer += agents_h;
+            }
+            if mcp_h > 0 {
+                footer += gap;
+                title(x, footer, w, &format!("MCP {}", servers.len()), SAPPHIRE, "");
+                self.items(x, footer + 1, w, &servers, mcp_h - 1, false, focus);
+                footer += mcp_h;
+            }
+            if session_h > 0 {
+                footer += gap;
+                title(x, footer, w, "SESSION", theme::GOLD, "");
+                let who = if agent.is_empty() { model.to_string() } else { format!("{}  ·  {}", model, agent) };
+                put(x + 1, footer + 1, w - 1, &who, theme::LILAC, theme::BG, theme::PLAIN);
+                if used {
+                    put(x + 1, footer + 2, w - 1, &format!("{} in  {} out  {}", count(input), count(output), money(cost)), theme::DIM, theme::BG, theme::PLAIN);
+                }
+            }
+            self.draw_diff(x, diff_start, w, diff_end);
+        } else {
+            self.draw_diff(x, y, w, end);
+        }
+    }
+
+    fn draw_diff(&mut self, x: usize, y: usize, w: usize, end: usize) {
+        if self.file.is_empty() || y + 1 >= end {
+            return;
+        }
+        let h = end - y - 1;
+        let offset = self.scroll.min(self.diff.len().saturating_sub(h));
+        self.page = h.saturating_sub(1).max(1);
+        let label = format!("DIFF  /  {}", self.file);
+        let pos = if offset > 0 || self.diff.len() > h { format!("{}/{}", offset + 1, self.diff.len()) } else { String::new() };
+        title(x, y, w, &label, EMERALD, &pos);
+        for (i, row) in self.diff.iter().skip(offset).take(h).enumerate() {
+            row.draw("", x, y + 1 + i, w);
+        }
+    }
+
+    fn items(&self, x: usize, y: usize, w: usize, items: &[Item], h: usize, agent: bool, focus: bool) {
+        let selected = |id: &str| match &self.selected {
+            Some(Target::Agent(a)) if agent => a == id,
+            Some(Target::Server(s)) if !agent => s == id,
+            _ => false,
+        };
+        let first = items.iter().position(|a| selected(&a.value)).unwrap_or(0).saturating_sub(h - 1);
+        for (i, a) in items.iter().skip(first).take(h).enumerate() {
+            let name = if agent && !a.about.is_empty() && i + first > 0 { format!("{} · {}", a.name, a.about) } else { a.name.clone() };
+            item(x, y + i, w, if a.here { "◆" } else { " " }, &name, &a.detail, a.tone, selected(&a.value) && focus);
+        }
+    }
+}
+
+pub fn chat_cols(cols: usize) -> usize {
+    cols * 58 / 100
+}
+
+fn agents(swarm: &Swarm, session: &str) -> Vec<Item> {
+    if swarm.count() > 0 { swarm.items(session) } else { Vec::new() }
+}
+
+fn put(x: usize, y: usize, w: usize, text: &str, fg: u32, bg: u32, attrs: i32) {
+    if w > 0 {
+        ffi::put(x, y, &clip(text, w), fg, bg, attrs, w);
+    }
+}
+
+fn title(x: usize, y: usize, w: usize, text: &str, color: u32, tail: &str) {
+    let n = ffi::text_width(tail);
+    let space = if n > 0 && w > n + 12 { w - n - 1 } else { w };
+    ffi::put(x, y, "▌", color, theme::BG, theme::PLAIN, 1);
+    let label = clip(text, space.saturating_sub(2));
+    let used = 1 + ffi::put(x + 1, y, &label, color, theme::BG, theme::BOLD, space.saturating_sub(1));
+    if used < space {
+        let rule = space - used - 1;
+        ffi::put(x + used + 1, y, &"─".repeat(rule), (color & 0xfefefe) >> 1, theme::BG, theme::PLAIN, rule);
+    }
+    if space < w {
+        put(x + space + 1, y, n, tail, color, theme::BG, theme::PLAIN);
+    }
+}
+
+fn item(x: usize, y: usize, w: usize, mark: &str, text: &str, right: &str, tone: u32, on: bool) {
+    let bg = if on { theme::PICK } else { theme::BG };
+    if on {
+        ffi::put(x, y, &" ".repeat(w), tone, bg, theme::PLAIN, w);
+    }
+    put(x, y, 1, if on { "›" } else { mark }, tone, bg, theme::PLAIN);
+    let n = ffi::text_width(right);
+    let tail = if w >= n + 10 { n + 2 } else { 0 };
+    if tail > 0 {
+        put(x + w - n - 1, y, n, right, tone, bg, theme::PLAIN);
+    }
+    put(x + 2, y, w.saturating_sub(tail + 2), text, if on { theme::BRIGHT } else { theme::TEXT }, bg, theme::PLAIN);
+}

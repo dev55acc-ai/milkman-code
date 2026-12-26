@@ -33,9 +33,9 @@ echo "PASS  x86-64 ELF, $(stat -c %s "$bin") bytes"
 ldd "$bin"
 
 cc -std=c11 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover \
-  "$here"/runtime/*.c "$here/tests/runtime_test.c" -o "$tmp/runtime_test"
+  "$here"/runtime/*.c "$here/tests/runtime_test.c" -lm -o "$tmp/runtime_test"
 ASAN_OPTIONS=detect_leaks=0 "$tmp/runtime_test"
-echo "PASS  runtime unit tests (HTTP, SSE, JSON, base64, files, balance) with sanitizers"
+echo "PASS  runtime unit tests (HTTP, SSE, JSON, base64, files, balance, art and renderer) with sanitizers"
 
 "$bin" --help | grep -q -- '--server'
 echo "PASS  --help exits 0"

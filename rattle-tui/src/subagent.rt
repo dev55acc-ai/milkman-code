@@ -7,6 +7,7 @@ use crate::theme;
 pub enum Status {
     Running,
     Idle,
+    Done,
     Failed,
 }
 
@@ -23,13 +24,14 @@ pub struct Swarm {
     pub title: String,
     status: Status,
     agents: Vec<Agent>,
+    answers: Vec<(String, String)>,
 }
 
 const DEEPEST: usize = 8;
 
 impl Swarm {
     pub fn new(root: &str) -> Swarm {
-        Swarm { root: root.to_string(), title: String::new(), status: Status::Idle, agents: Vec::new() }
+        Swarm { root: root.to_string(), title: String::new(), status: Status::Idle, agents: Vec::new(), answers: Vec::new() }
     }
 
     /// Whether a session is the main one or below it.
@@ -38,9 +40,12 @@ impl Swarm {
     }
 
     /// Add a subagent, or update the one that is here. Returns whether it is new.
-    pub fn add(&mut self, agent: Agent) -> bool {
+    pub fn add(&mut self, mut agent: Agent) -> bool {
         match self.agents.iter_mut().find(|a| a.id == agent.id) {
             Some(old) => {
+                if agent.status == Status::Idle && (old.status == Status::Done || old.status == Status::Failed) {
+                    agent.status = old.status;
+                }
                 *old = agent;
                 false
             }
@@ -87,6 +92,32 @@ impl Swarm {
         self.agents.len()
     }
 
+    pub fn title_of(&self, id: &str) -> &str {
+        if id == self.root {
+            return &self.title;
+        }
+        self.agents.iter().find(|a| a.id == id).map_or("", |a| a.title.as_str())
+    }
+
+    pub fn children(&self) -> &[Agent] {
+        &self.agents
+    }
+
+    pub fn answer(&mut self, id: &str, text: &str) {
+        let excerpt: String = text.trim().lines().take(3).collect::<Vec<&str>>().join("\n").chars().take(600).collect();
+        if let Some(old) = self.answers.iter_mut().find(|a| a.0 == id) {
+            old.1 = excerpt;
+        } else {
+            self.answers.push((id.to_string(), excerpt));
+        }
+    }
+
+    pub fn child(&self, id: &str) -> Option<(Status, &str)> {
+        let a = self.agents.iter().find(|a| a.id == id)?;
+        let answer = self.answers.iter().find(|text| text.0 == id).map_or("", |text| text.1.as_str());
+        Some((a.status, answer))
+    }
+
     /// The tree as rows of a list.
     pub fn items(&self, current: &str) -> Vec<Item> {
         let title = if self.title.is_empty() { "this conversation" } else { self.title.as_str() };
@@ -113,6 +144,7 @@ fn item(id: &str, name: String, title: &str, status: Status, current: &str) -> I
     let (detail, tone) = match status {
         Status::Running => ("● running", theme::GREEN),
         Status::Idle => ("○ idle", theme::DIM),
+        Status::Done => ("✓ done", theme::GREEN),
         Status::Failed => ("✗ error", theme::RED),
     };
     Item { value: id.to_string(), name, about: title.replace('\n', " "), detail: detail.to_string(), tone, here: id == current }

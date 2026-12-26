@@ -3,7 +3,8 @@
 
 use crate::highlight;
 use crate::highlight::{Lang, Sides, Token};
-use crate::rows::{clean, clip, lit, wrap, Row};
+use crate::rows::{clean, clip, lit, wrap, wrap_hanging, Row};
+use crate::subagent::Status;
 use crate::theme;
 
 #[derive(Clone, Copy, PartialEq)]
@@ -21,12 +22,25 @@ pub struct Line {
     text: String,
 }
 
+pub struct Change {
+    pub path: String,
+    pub plus: usize,
+    pub minus: usize,
+    from: usize,
+    to: usize,
+}
+
 pub struct Card {
     pub name: String,
     pub arg: String,
     pub note: String,
     pub plus: usize,
     pub minus: usize,
+    pub changes: Vec<Change>,
+    pub child: String,
+    pub agent: String,
+    pub child_state: Option<Status>,
+    pub answer: String,
     body: Vec<Line>, // the change it makes
     out: Vec<Line>,  // what it printed
     lost: usize,     // lines past KEPT
@@ -36,6 +50,13 @@ const KEPT: usize = 5000; // lines of one card kept in memory
 const DIFF_SHOWN: usize = 10;
 const OUT_SHOWN: usize = 5;
 
+#[derive(Clone, Copy)]
+enum Display {
+    Preview(usize),
+    Clipped,
+    Wrapped(usize),
+}
+
 impl Card {
     pub fn new(name: &str, arg: &str) -> Card {
         Card {
@@ -44,6 +65,11 @@ impl Card {
             note: String::new(),
             plus: 0,
             minus: 0,
+            changes: Vec::new(),
+            child: String::new(),
+            agent: String::new(),
+            child_state: None,
+            answer: String::new(),
             body: Vec::new(),
             out: Vec::new(),
             lost: 0,
@@ -56,14 +82,37 @@ impl Card {
             Look::Del => self.minus += 1,
             _ => {}
         }
+        if let Some(file) = self.changes.last_mut() {
+            if look == Look::Add {
+                file.plus += 1;
+            } else if look == Look::Del {
+                file.minus += 1;
+            }
+        }
         if self.body.len() < KEPT {
             self.body.push(Line { look, text: text.to_string() });
         } else {
             self.lost += 1;
         }
+        if let Some(file) = self.changes.last_mut() {
+            file.to = self.body.len();
+        }
+    }
+
+    pub fn file(&mut self, path: &str) {
+        let from = self.body.len();
+        self.changes.push(Change { path: clean(path), plus: 0, minus: 0, from, to: from });
     }
 
     pub fn output(&mut self, text: &str) {
+        if self.name == "subagent" || self.name == "task" || !self.agent.is_empty() {
+            if let Some((_, rest)) = text.split_once("(sessionID: ") {
+                if let Some((id, _)) = rest.split_once(')') {
+                    self.child = id.to_string();
+                    self.child_state = Some(Status::Running);
+                }
+            }
+        }
         self.out.clear();
         for line in clean(text).trim_end().lines() {
             if self.out.len() < KEPT {
@@ -123,6 +172,7 @@ impl Card {
                         self.arg = path.to_string();
                     }
                     files += 1;
+                    self.file(path);
                     self.add(Look::File, &line[4..]);
                     inside = true;
                 }
@@ -144,14 +194,56 @@ impl Card {
         }
     }
 
+    pub fn diff_rows(&self, file: usize, width: usize, expanded: bool, rows: &mut Vec<Row>) {
+        let change = &self.changes[file];
+        let display = if expanded { Display::Wrapped(2) } else { Display::Clipped };
+        section(&self.body[change.from..change.to], highlight::lang_of(&change.path), display, width, rows);
+    }
+
     /// The card's rows. open shows everything instead of a preview.
-    pub fn layout(&self, failed: bool, open: bool, width: usize) -> Vec<Row> {
+    pub fn layout(&self, failed: bool, running: bool, open: bool, compact: bool, width: usize) -> Vec<Row> {
         let mut rows = Vec::new();
+        if self.name == "subagent" || self.name == "task" || !self.agent.is_empty() {
+            let agent = if self.agent.is_empty() { "subagent" } else { self.agent.as_str() };
+            let (state, tone) = if failed || self.child_state == Some(Status::Failed) {
+                ("failed", theme::RED)
+            } else if running || self.child_state == Some(Status::Running) {
+                ("running", theme::VIOLET)
+            } else {
+                ("done", theme::GREEN)
+            };
+            let lead = format!("{} · {}", agent, state);
+            let task = if self.arg.is_empty() { String::new() } else { format!(" · {}", self.arg) };
+            rows.push(Row::of(vec![lit(&lead, tone, theme::BOLD), lit(&clip(&task, width.saturating_sub(crate::ffi::text_width(&lead))), theme::TEXT, theme::PLAIN)], theme::BG));
+            if !self.answer.is_empty() {
+                for line in self.answer.lines().take(3) {
+                    rows.push(Row::of(vec![lit(&clip(line, width), theme::DIM, theme::PLAIN)], theme::BG));
+                }
+            } else if self.child.is_empty() && self.child_state != Some(Status::Running) {
+                section(&self.out, Lang::None, display(open, 3), width, &mut rows);
+                return rows;
+            }
+            if open {
+                section(&self.out, Lang::None, Display::Wrapped(0), width, &mut rows);
+            }
+            return rows;
+        }
+        if compact && !open && !self.changes.is_empty() {
+            let name = if self.name.is_empty() { "edit" } else { self.name.as_str() };
+            let path = if self.arg.is_empty() { self.changes[0].path.as_str() } else { self.arg.as_str() };
+            let plus = format!("  +{}", self.plus);
+            let minus = format!(" -{}", self.minus);
+            let path_w = width.saturating_sub(crate::ffi::text_width(name) + plus.len() + minus.len() + 2);
+            let shown = if path_w > 0 { format!("  {}", clip(path, path_w)) } else { String::new() };
+            rows.push(Row::of(vec![lit(name, theme::GOLD, theme::BOLD), lit(&shown, theme::TEXT, theme::PLAIN),
+                lit(&plus, theme::GREEN, theme::PLAIN), lit(&minus, theme::RED, theme::PLAIN)], theme::BG));
+            return rows;
+        }
         self.title(width, &mut rows);
-        section(&self.body, highlight::lang_of(if self.arg.is_empty() { &self.name } else { &self.arg }), open, DIFF_SHOWN, width, &mut rows);
+        section(&self.body, highlight::lang_of(if self.arg.is_empty() { &self.name } else { &self.arg }), display(open, DIFF_SHOWN), width, &mut rows);
         // An edit's own message only repeats the title, unless it failed.
         if self.body.is_empty() || failed {
-            section(&self.out, Lang::None, open, OUT_SHOWN, width, &mut rows);
+            section(&self.out, Lang::None, display(open, OUT_SHOWN), width, &mut rows);
         }
         if open && self.lost > 0 {
             rows.push(Row::of(vec![lit(&format!("… {} more lines not kept", self.lost), theme::DIM, theme::PLAIN)], theme::BG));
@@ -202,9 +294,16 @@ impl Card {
     }
 }
 
-fn section(lines: &[Line], lang: Lang, open: bool, shown: usize, width: usize, rows: &mut Vec<Row>) {
+fn display(open: bool, shown: usize) -> Display {
+    if open { Display::Wrapped(0) } else { Display::Preview(shown) }
+}
+
+fn section(lines: &[Line], lang: Lang, display: Display, width: usize, rows: &mut Vec<Row>) {
     // Hiding a single line would save nothing, since the count takes one too.
-    let n = if open || lines.len() <= shown + 1 { lines.len() } else { shown };
+    let n = match display {
+        Display::Preview(shown) if lines.len() > shown + 1 => shown,
+        _ => lines.len(),
+    };
     let mut lang = lang;
     let mut sides = Sides { new: 0, old: 0 };
     for line in lines[..n].iter() {
@@ -230,20 +329,25 @@ fn section(lines: &[Line], lang: Lang, open: bool, shown: usize, width: usize, r
             }
             _ => colors.push(Token { to: line.text.len(), fg }),
         }
-        if !open {
+        if let Display::Wrapped(indent) = display {
+            let mut parts = Vec::new();
+            let indent = if width > indent + 1 { indent } else { 0 };
+            wrap_hanging(&line.text, 0, width, indent, &mut parts);
+            for (i, (from, to)) in parts.iter().enumerate() {
+                let mut row = colored(&line.text, *from, *to, &colors, fill);
+                if i > 0 && indent > 0 {
+                    row.spans.insert(0, lit("  ", theme::DIM, theme::PLAIN));
+                }
+                rows.push(row);
+            }
+        } else {
             let shown = clip(&line.text, width);
-            let cut = if shown == line.text { shown.len() } else { shown.trim_end_matches('…').len() };
+            let cut = if shown == line.text { shown.len() } else { shown.len().saturating_sub('…'.len_utf8()) };
             let mut row = colored(&line.text, 0, cut, &colors, fill);
             if cut < shown.len() {
                 row.spans.push(lit("…", theme::DIM, theme::PLAIN));
             }
             rows.push(row);
-            continue;
-        }
-        let mut parts = Vec::new();
-        wrap(&line.text, 0, width, &mut parts);
-        for (from, to) in parts.iter() {
-            rows.push(colored(&line.text, *from, *to, &colors, fill));
         }
     }
     if n < lines.len() {

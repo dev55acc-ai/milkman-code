@@ -14,6 +14,7 @@ use crate::modal;
 use crate::modal::{Modal, Pick};
 use crate::protocol;
 use crate::protocol::{Call, Update};
+use crate::scene::{Scene, Stage};
 use crate::secret;
 use crate::secret::KeyBox;
 use crate::services;
@@ -21,6 +22,7 @@ use crate::services::{Fetch, Language, Mcp, Plugins};
 use crate::status;
 use crate::subagent::{Status, Swarm};
 use crate::viewport::{Entry, Kind, Viewport};
+use crate::workbench::{Act, Bench};
 
 const FRAME_MS: i64 = 33;
 const ESC_MS: i64 = 40;
@@ -46,16 +48,21 @@ pub enum Conn {
 pub struct Options {
     pub server: Option<String>, // attach here instead of starting a server
     pub password: String,
+    pub no_intro: bool,
+    pub reduced: bool,
 }
 
 pub struct App {
     pub cols: usize,
     pub rows: usize,
     pub view: Viewport,
+    pub scene: Scene,
+    pub bench: Bench,
     pub input: Composer,
     pub conn: Conn,
     pub model: String,
     pub session: String,
+    opened: bool,
     pub busy: bool,
     pub busy_since: i64,
     pub stopping: bool,
@@ -73,10 +80,12 @@ pub struct App {
     pub languages: Option<Vec<Language>>, // None until they are asked for
     pub plugins: Option<Plugins>,
     pub providers: Option<Vec<String>>,
+    model_providers: Vec<(String, String)>,
     pub version: String,
     pub pid: i64,
     pub url: String,
     pub folder: String,
+    pub user_home: String,
     fetches: [Fetch; 3], // config, plugins, providers
     main_uses: (String, String), // model and agent of the main session while a subagent's shows
     armed_at: i64,   // when the keys of the current question start to work
@@ -103,10 +112,13 @@ pub fn run(options: Options) -> bool {
         cols: 80,
         rows: 24,
         view: Viewport::new(),
+        scene: Scene::new(ffi::now_ms(), options.no_intro, options.reduced),
+        bench: Bench::new(),
         input: Composer::new(),
         conn: Conn::Connecting,
         model: String::new(),
         session: String::new(),
+        opened: false,
         busy: false,
         busy_since: 0,
         stopping: false,
@@ -124,10 +136,12 @@ pub fn run(options: Options) -> bool {
         languages: None,
         plugins: None,
         providers: None,
+        model_providers: Vec::new(),
         version: String::new(),
         pid: 0,
         url: String::new(),
         folder: String::new(),
+        user_home: std::env::var("HOME").unwrap_or_default(),
         fetches: [Fetch::new(), Fetch::new(), Fetch::new()],
         main_uses: (String::new(), String::new()),
         armed_at: 0,
@@ -159,11 +173,15 @@ impl App {
         let mut typed = 0;
         while !self.quit {
             let now = ffi::now_ms();
-            let moving = self.busy || self.view.is_empty() || self.conn == Conn::Connecting || self.conn == Conn::Reconnecting;
+            let moving = self.scene.moving(self.cols, self.rows, now) || self.working() && !self.scene.reduced || self.bench.moving();
             let mut wait = 60_000;
             if moving || self.dirty {
                 wait = drawn + FRAME_MS - now;
             }
+            let clock_at = if self.busy && self.scene.reduced {
+                self.busy_since + ((drawn - self.busy_since).max(0) / 1000 + 1) * 1000
+            } else { i64::MAX };
+            wait = least(wait, clock_at - now);
             if self.keys.waiting() || self.keys.pasting() {
                 wait = least(wait, ESC_MS);
             }
@@ -195,13 +213,37 @@ impl App {
             }
             // Echo typing at once. Everything else shares the frame rate, so a
             // burst of tokens costs one redraw.
-            if echo || (moving || self.dirty) && now - drawn >= FRAME_MS {
+            if !self.quit && (echo || now >= clock_at || (moving || self.dirty) && now - drawn >= FRAME_MS) {
+                self.refresh_bench(now);
+                self.scene.update(self.cols, self.rows, now, self.wants_chat(), self.dirty || echo);
                 self.refresh_status();
-                layout::draw(self, now);
+                let cursor = layout::draw(self, now);
+                let took = ffi::present(cursor);
+                self.scene.presented(took);
                 drawn = now;
                 self.dirty = false;
             }
         }
+    }
+
+    fn wants_chat(&self) -> bool {
+        self.opened || self.bench.enabled || !self.view.is_empty() || !self.asks.is_empty() || !self.forms.is_empty()
+    }
+
+    pub fn working(&self) -> bool {
+        self.busy || self.swarm.running() > 0
+    }
+
+    pub fn questioning(&self) -> bool {
+        !self.asks.is_empty() || !self.forms.is_empty()
+    }
+
+    fn refresh_bench(&mut self, now: i64) {
+        self.bench.refresh(&self.view, &self.folder, &self.swarm, self.cols, now, self.scene.reduced);
+    }
+
+    pub fn stage_home(&self) -> bool {
+        self.scene.stage == Stage::Home || self.scene.stage == Stage::Intro && !self.wants_chat()
     }
 
     fn error(&mut self, text: &str) {
@@ -338,8 +380,10 @@ impl App {
 
     fn show(&mut self, id: &str) {
         self.session = id.to_string();
+        self.opened = !id.is_empty();
         self.load += 1; // replies about the old session no longer count
         self.view.clear();
+        self.bench.reset(id.is_empty());
         self.busy = false;
         self.stopping = false;
         self.cost = 0;
@@ -374,10 +418,16 @@ impl App {
             return;
         }
         let pages = std::mem::take(&mut self.pages);
+        if self.in_subagent() {
+            if let Some(reply) = pages.iter().rev().find(|e| e.kind == Kind::Reply) {
+                self.swarm.answer(&self.session, &reply.text);
+            }
+        }
         if pages.is_empty() && !self.resync {
             self.notice("This session has no messages yet.");
         }
         self.view.merge(pages);
+        self.refresh_child_cards();
         self.call(protocol::active_sessions(), Call::Active(load));
     }
 
@@ -405,6 +455,9 @@ impl App {
     fn on_event(&mut self, ev: Event, now: i64) {
         match ev.kind {
             ffi::EV_INPUT => {
+                if self.scene.stage == Stage::Intro {
+                    self.scene.end_intro(now, self.wants_chat());
+                }
                 self.keys.feed(&ev.data);
                 while let Some(key) = self.keys.next() {
                     self.on_key(key, now);
@@ -465,13 +518,24 @@ impl App {
         if self.swarm.has(&msg.session) {
             let status = match &msg.update {
                 Update::Started => Some(Status::Running),
-                Update::Succeeded | Update::Interrupted => Some(Status::Idle),
+                Update::Succeeded => Some(Status::Done),
+                Update::Interrupted => Some(Status::Idle),
                 Update::Failed(_) => Some(Status::Failed),
                 _ => None,
             };
             if let Some(status) = status {
                 self.swarm.set(&msg.session, status);
+                if status == Status::Running && msg.session != self.swarm.root {
+                    self.swarm.answer(&msg.session, "");
+                }
+                self.refresh_child(&msg.session);
                 self.refresh_swarm();
+            }
+            if msg.session != self.swarm.root {
+                if let Update::TextEnd { text, .. } = &msg.update {
+                    self.swarm.answer(&msg.session, text);
+                    self.refresh_child(&msg.session);
+                }
             }
             if let Update::Renamed(title) = &msg.update {
                 self.swarm.rename(&msg.session, title);
@@ -586,7 +650,10 @@ impl App {
                 }
             }
             Update::Tool { key, card } => self.view.tool(&key, card),
-            Update::ToolDone { key, ok, output } => self.view.tool_done(&key, ok, &output),
+            Update::ToolDone { key, ok, output } => {
+                let child = self.view.tool_done(&key, ok, &output);
+                self.refresh_child(&child);
+            }
             Update::Usage { cost, input, output } => {
                 self.cost = cost;
                 self.tokens_in = input;
@@ -616,8 +683,13 @@ impl App {
                     return;
                 }
                 self.swarm = Swarm::new(&id);
+                self.swarm.title = j.text("data.title");
                 self.session = id;
                 self.folder = j.text("data.location.directory");
+                let agent = j.text("data.agent");
+                if !agent.is_empty() {
+                    self.agent = agent;
+                }
                 let model = protocol::model_of(&j, "data.model");
                 if !model.is_empty() {
                     self.model = model;
@@ -765,7 +837,13 @@ impl App {
             Call::ProviderNames => {
                 let stale = self.fetches[2].done();
                 if ok {
-                    self.providers = Some(protocol::enabled_providers(&Json::parse(body)));
+                    self.model_providers = protocol::enabled_providers(&Json::parse(body));
+                    self.providers = Some(self.model_providers.iter().map(|p| p.1.clone()).collect());
+                    if let Some(m) = &mut self.modal {
+                        if m.pick == Pick::Models {
+                            m.model_providers(&self.model_providers);
+                        }
+                    }
                 }
                 if stale {
                     self.ask_setup(2);
@@ -870,6 +948,7 @@ impl App {
                 if ok && load == self.load {
                     let j = Json::parse(body);
                     self.swarm.sync(|id| protocol::active(&j, id));
+                    self.refresh_child_cards();
                     self.refresh_swarm();
                     if protocol::active(&j, &self.session) {
                         self.work(ffi::now_ms());
@@ -934,6 +1013,21 @@ impl App {
             }
         }
         self.refresh_swarm();
+        self.refresh_child_cards();
+    }
+
+    fn refresh_child(&mut self, id: &str) {
+        if let Some((status, answer)) = self.swarm.child(id) {
+            self.view.child_update(id, status, answer);
+        }
+    }
+
+    fn refresh_child_cards(&mut self) {
+        for a in self.swarm.children().iter() {
+            if let Some((status, answer)) = self.swarm.child(&a.id) {
+                self.view.child_update(&a.id, status, answer);
+            }
+        }
     }
 
     fn refresh_swarm(&mut self) {
@@ -1077,6 +1171,7 @@ impl App {
         }
         if let Some(m) = &mut self.modal {
             if m.pick == Pick::Models {
+                m.model_providers(&self.model_providers);
                 m.fill(items, "The model list is still loading. It fills in here.");
             }
         }
@@ -1209,7 +1304,26 @@ impl App {
             Some(key) => key,
             None => return,
         };
-        let width = layout::input_width(self.cols);
+        if !self.questioning() {
+            if let Key::Workspace = key {
+                self.bench.toggle(self.cols, now, self.scene.reduced);
+                return;
+            }
+            if self.bench.focused {
+                self.refresh_bench(now);
+                match self.bench.key(key, &self.swarm, &self.mcp, &self.session) {
+                    Act::Stay => return,
+                    Act::Visit(id) => return self.visit(&id),
+                    Act::Mcp(id) => return self.open_panel(Pick::Mcp, &id),
+                    Act::Return(key) => return self.composer_key(key, now),
+                }
+            }
+        }
+        self.composer_key(key, now);
+    }
+
+    fn composer_key(&mut self, key: Key, now: i64) {
+        let width = layout::composer_width(self);
         if self.mentions.open() {
             match key {
                 Key::Up => return self.mentions.up(),
@@ -1217,6 +1331,12 @@ impl App {
                 Key::Enter | Key::Tab => return self.mentions.choose(&mut self.input),
                 Key::Esc => return self.mentions.dismiss(),
                 _ => {}
+            }
+        }
+        if let Key::Tab = key {
+            if !self.questioning() && self.bench.can_tab(self.cols, self.rows) && self.input.matches(false).is_empty() {
+                self.bench.focused = true;
+                return;
             }
         }
         // With nothing typed, these keys leave a subagent's transcript.
@@ -1267,7 +1387,7 @@ impl App {
                 }
             }
             Key::Interrupt => self.interrupt(),
-            Key::Swarm => {}
+            Key::Swarm | Key::Workspace => {}
         }
         self.mentions.follow(&self.input, quiet);
     }
@@ -1289,6 +1409,14 @@ impl App {
     fn submit(&mut self, now: i64) {
         if self.input.text.trim().is_empty() {
             return;
+        }
+        if let Some((draft, command)) = self.input.text.rsplit_once('\n') {
+            if command.trim() == "/intro" && self.input.cursor == self.input.text.len() {
+                let draft = draft.to_string();
+                self.input.set(&draft);
+                self.scene.replay(now, self.cols, self.rows);
+                return;
+            }
         }
         if self.input.text.starts_with('/') && !self.input.text.contains('\n') {
             let line = self.input.take();
@@ -1326,16 +1454,25 @@ impl App {
         if found.len() == 1 {
             name = input::COMMANDS[found[0]].name;
         }
-        self.view.to_end();
+        if name != "/intro" && name != "/split" && name != "/focus" {
+            self.view.to_end();
+        }
         match name {
             "/quit" => self.quit = true,
-            "/clear" => self.view.clear(),
+            "/clear" => {
+                self.view.clear_display();
+                self.opened = false;
+                self.bench.reset(true);
+            }
+            "/intro" => self.scene.replay(ffi::now_ms(), self.cols, self.rows),
+            "/split" | "/focus" => self.bench.choose(name == "/split", self.cols, ffi::now_ms(), self.scene.reduced),
             "/help" => self.help(),
             "/models" => {
                 if rest.is_empty() {
                     self.modal = Some(Modal::new(Pick::Models, ""));
                 }
                 self.call(protocol::models(), Call::Models(rest.to_string()));
+                self.ask_setup(2);
             }
             "/sessions" => {
                 self.modal = Some(Modal::new(Pick::Sessions, rest));
@@ -1465,6 +1602,10 @@ impl App {
         out.push_str("\n  @ lists files. Tab or Enter puts one in the prompt, and it is sent along.");
         out.push_str("\n  Ctrl-G shows the subagents. Esc or Backspace returns from one's transcript.");
         out.push_str("\n  Ctrl-C stops a reply, clears the prompt, or quits.");
+        out.push_str("\n  Ctrl-T switches workspace layout. Tab focuses the workbench if there is nothing to complete.");
+        out.push_str("\n  In the workbench, ↑/↓ select, Enter opens, PgUp/PgDn/Home/End scroll the diff, and Esc returns to the composer.");
+        out.push_str("\n  /intro on a new last line replays the opening without sending the draft.");
+        out.push_str("\n  --no-intro or MILKMAN_NO_INTRO=1 skips startup. MILKMAN_REDUCED_MOTION=1 stops motion.");
         self.notice(&out);
     }
 }

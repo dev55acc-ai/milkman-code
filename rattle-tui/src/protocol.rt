@@ -184,13 +184,24 @@ fn texts(j: &Json, path: &str) -> Vec<String> {
 fn card(j: &Json, at: &str, name: &str) -> Card {
     let field = |f: &str| j.str(&format!("{}.{}", at, f));
     let mut card = Card::new(name, &summary(j, at));
+    if let Some(agent) = field("agent").or(field("subagent_type")) {
+        if let Some(task) = field("description").or(field("prompt")) {
+            card.agent = crate::rows::clean(&agent);
+            card.arg = crate::rows::clean(&task.replace('\n', " "));
+            card.child = field("sessionID").unwrap_or_default();
+        }
+    }
     if let Some(patch) = field("patchText") {
         card.arg = String::new();
         card.patch(&patch);
-    } else if let (Some(old), Some(new)) = (field("oldString"), field("newString")) {
-        card.replaced(&old, &new);
-    } else if let (Some(_), Some(content)) = (field("path").or(field("filePath")), field("content")) {
-        card.written(&content);
+    } else if let Some(path) = field("path").or(field("filePath")) {
+        if let (Some(old), Some(new)) = (field("oldString"), field("newString")) {
+            card.file(&path);
+            card.replaced(&old, &new);
+        } else if let Some(content) = field("content") {
+            card.file(&path);
+            card.written(&content);
+        }
     }
     card
 }
@@ -404,9 +415,10 @@ pub fn model_items(j: &Json, current: &str) -> Vec<Item> {
             detail = if detail.is_empty() { price } else { format!("{}  {}", detail, price) };
         }
         let name = j.text(&format!("{}.name", at));
+        let id = j.text(&format!("{}.id", at));
         out.push(Item {
             here: value == current,
-            name: if name.is_empty() { value.clone() } else { name },
+            name: if name.is_empty() { id } else { name },
             about: value.clone(),
             value,
             detail,
@@ -594,13 +606,13 @@ pub fn plugin_counts(j: &Json) -> Plugins {
     out
 }
 
-/// The names of the providers that are on. The reply holds keys too, and those stay unread.
-pub fn enabled_providers(j: &Json) -> Vec<String> {
+/// IDs and names of providers that are on. Their settings stay unread.
+pub fn enabled_providers(j: &Json) -> Vec<(String, String)> {
     let mut out = Vec::new();
     let mut i = 0;
     while i < j.count("data") {
         if j.text(&format!("data.{}.activation", i)) != "disabled" {
-            out.push(j.text(&format!("data.{}.name", i)));
+            out.push((j.text(&format!("data.{}.id", i)), j.text(&format!("data.{}.name", i))));
         }
         i += 1;
     }
@@ -633,7 +645,7 @@ pub fn agents(j: &Json) -> Vec<Agent> {
     while i < j.count("data") {
         let at = format!("data.{}", i);
         let busy = number(j, &format!("{}.time.busy", at), 1);
-        let failed = j.text(&format!("{}.outcome", at)) == "failed";
+        let outcome = j.text(&format!("{}.outcome", at));
         out.push((number(j, &format!("{}.time.created", at), 1), Agent {
             id: j.text(&format!("{}.id", at)),
             parent: j.text(&format!("{}.parentID", at)),
@@ -641,8 +653,10 @@ pub fn agents(j: &Json) -> Vec<Agent> {
             title: j.text(&format!("{}.title", at)),
             status: if busy > 0 && busy >= number(j, &format!("{}.time.idle", at), 1) {
                 Status::Running
-            } else if failed {
+            } else if outcome == "failed" {
                 Status::Failed
+            } else if outcome == "succeeded" {
+                Status::Done
             } else {
                 Status::Idle
             },

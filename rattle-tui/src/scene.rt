@@ -1,0 +1,208 @@
+use crate::ffi;
+use crate::theme;
+
+pub const INTRO_MS: i64 = 2600;
+pub const CHAT_MS: i64 = 450;
+pub const CHAT_REVEAL: i64 = 670;
+pub const EMBLEM_COLS: usize = 14;
+const QUIET_MS: i64 = 10_000;
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum Stage {
+    Intro,
+    Home,
+    Entering,
+    Chat,
+}
+
+pub struct Scene {
+    pub stage: Stage,
+    pub since: i64,
+    pub reduced: bool,
+    pub angle: i32,
+    last: i64,
+    active: i64,
+    slow: usize,
+    replay: bool,
+}
+
+impl Scene {
+    pub fn new(now: i64, no_intro: bool, reduced: bool) -> Scene {
+        let stage = if no_intro || reduced { Stage::Home } else { Stage::Intro };
+        Scene { stage, since: now, reduced, angle: 0, last: now, active: now, slow: 0, replay: false }
+    }
+
+    pub fn replay(&mut self, now: i64, cols: usize, rows: usize) {
+        if !self.reduced && cols >= 60 && rows >= 16 {
+            self.stage = Stage::Intro;
+            self.since = now;
+            self.slow = 0;
+            self.replay = true;
+        }
+    }
+
+    pub fn end_intro(&mut self, now: i64, chat: bool) {
+        self.stage = if self.replay && chat { Stage::Chat } else { Stage::Home };
+        self.since = now;
+        self.last = now;
+        self.active = now;
+        self.angle = 0;
+    }
+
+    pub fn moving(&self, cols: usize, rows: usize, now: i64) -> bool {
+        match self.stage {
+            Stage::Intro | Stage::Entering => true,
+            Stage::Home => !self.reduced && has_galaxy(cols, rows) && self.last < self.active + QUIET_MS && now >= self.last,
+            _ => false,
+        }
+    }
+
+    pub fn update(&mut self, cols: usize, rows: usize, now: i64, chat: bool, active: bool) {
+        if self.stage == Stage::Intro {
+            let finished = now - self.since >= INTRO_MS;
+            if cols < 60 || rows < 16 || self.slow >= 3 || finished {
+                self.end_intro(now, chat);
+            } else {
+                return;
+            }
+        }
+        if chat && self.stage == Stage::Home {
+            self.stage = if self.reduced || rows < 9 { Stage::Chat } else { Stage::Entering };
+            self.since = now;
+        }
+        if !chat && self.stage != Stage::Home {
+            self.stage = Stage::Home;
+            self.since = now;
+            self.active = now;
+            self.last = now;
+        }
+        if self.stage == Stage::Entering && now - self.since >= CHAT_MS {
+            self.stage = Stage::Chat;
+        }
+        if self.stage == Stage::Home && !self.reduced {
+            let until = now.min(self.active + QUIET_MS);
+            let dt = (until - self.last).max(0);
+            let pace = (self.active + QUIET_MS - until).clamp(0, 2400);
+            self.angle = (self.angle + (dt * pace / 12_000) as i32) % 6283;
+            self.last = now;
+        }
+        if active {
+            self.active = now;
+        }
+    }
+
+    pub fn presented(&mut self, micros: i64) {
+        if self.stage == Stage::Intro {
+            self.slow = if micros > 90_000 { self.slow + 1 } else { 0 };
+        }
+    }
+}
+
+pub fn has_galaxy(cols: usize, rows: usize) -> bool {
+    cols >= 72 && rows >= 18
+}
+
+pub fn ease(ms: i64, duration: i64) -> i64 {
+    let t = ms.clamp(0, duration) * 1000 / duration;
+    t * t * (3000 - 2 * t) / 1_000_000
+}
+
+pub fn mix(from: i32, to: i32, p: i64) -> i32 {
+    (from as i64 + (to as i64 - from as i64) * p / 1000) as i32
+}
+
+pub struct Home {
+    pub x: usize,
+    pub width: usize,
+    pub y: usize,
+    pub mark: usize,
+    pub mark_h: usize,
+    pub art: bool,
+    gx: i32,
+    gy: i32,
+    scale: i32,
+}
+
+impl Home {
+    pub fn new(cols: usize, rows: usize) -> Home {
+        let art = has_galaxy(cols, rows);
+        let x = if cols >= 64 { (cols / 40).max(2) } else if cols >= 18 { 1 } else { 0 };
+        let room = cols.saturating_sub(2 * x);
+        let mark = if cols >= 92 && rows >= 25 { 66 } else if room >= 43 && rows >= 17 { 43 } else { 7 };
+        let width = if mark > 7 { mark } else { room.min(60) };
+        let mark_h = if mark == 66 { 8 } else if mark == 43 { 5 } else { 1 };
+        let y = if rows >= 10 { (rows * 2 / 9).max(2) } else { 1 };
+        Home {
+            x, width, y, mark, mark_h, art,
+            gx: cols as i32 * if cols < 104 { 935 } else { 783 }, gy: rows as i32 * 444,
+            scale: camera(8500, rows),
+        }
+    }
+
+    pub fn art(&self, angle: i32) {
+        if self.art {
+            ffi::galaxy(self.gx, self.gy, self.scale, angle, 1000, 0, 0, 65_535, 65_535);
+            ffi::home_shade(self.x as i32, self.y as i32, self.width + 1, self.mark_h + 9, 775);
+        }
+        self.word(self.x as i32, self.y as i32, 0, 0, 1200);
+    }
+
+    fn word(&self, x: i32, y: i32, from_x: i32, from_y: i32, flight: i32) {
+        if self.mark > 7 {
+            ffi::wordmark(x, y, self.mark == 66, from_x, from_y, flight);
+        } else if flight >= 930 && y >= 0 && x >= 0 {
+            ffi::put(x as usize, y as usize, "MILKMAN", theme::GOLD, theme::BG, theme::BOLD, 7);
+        }
+    }
+
+    pub fn intro(&self, cols: usize, rows: usize, ms: i64) {
+        let mid_x = cols as i32 * 500;
+        let mid_y = rows as i32 * 500;
+        let t = ((ms - 100) * 1000 / 800).clamp(0, 1000);
+        let pull = 1000 - (1000 - t) * (1000 - t) * (1000 - t) / 1_000_000;
+        let home = ease(ms - 1700, 900);
+        let word_x = cols.saturating_sub(self.mark) as i32 / 2;
+        let word_y = (rows.saturating_sub(self.mark_h) / 2) as i32;
+        let word_at = mix(word_x, self.x as i32, home);
+        let y = mix(word_y, self.y as i32, home);
+        let lock = ease(ms - 1040, 620);
+        let reenter = ease(ms - 2150, 410);
+        let dim = mix(mix(1000, 300, lock), if self.art { 1000 } else { 0 }, reenter);
+        ffi::galaxy(
+            mix(mid_x, self.gx, home), mix(mid_y, self.gy, home),
+            mix(mix(camera(1600, rows), camera(8200, rows), pull), self.scale, home),
+            mix(mix(-1000, 600, pull), 0, home), dim, 0, 0, rows, cols,
+        );
+        if self.art && ms >= 1920 {
+            ffi::home_shade(self.x as i32, self.y as i32, self.width + 1, self.mark_h + 9, mix(0, 775, reenter));
+        }
+        if ms >= 700 {
+            if self.mark > 7 && ms >= 1230 {
+                let shadow = lock * (1000 - ease(ms - 2390, 170)) / 1000;
+                ffi::wordmark_shade(word_at, y, self.mark == 66, mix(0, 690, shadow));
+            }
+            self.word(word_at, y, mid_x / 1000, mid_y / 1000, (ms - 700) as i32);
+        }
+    }
+
+    pub fn collapse(&self, angle: i32, progress: i64, rows: usize, rail: bool) {
+        if !self.art || progress >= 1000 {
+            return;
+        }
+        let travel = ease(progress, CHAT_REVEAL);
+        let lift = ease(progress - 85, CHAT_REVEAL - 85);
+        let scale = mix(self.scale, 54_000, travel);
+        let radius = mix(440_000, 205_000, travel) / scale;
+        let dim = mix(mix(1000, 660, travel), 0, ease(progress - CHAT_REVEAL, 1000 - CHAT_REVEAL));
+        ffi::galaxy(mix(self.gx, 6500, travel), mix(self.gy, 1500, lift),
+            scale, angle + progress as i32 * 6, dim, radius.max(1),
+            if rail { 1 } else { 0 }, if rail { 2 } else { rows }, if rail { EMBLEM_COLS } else { 65_535 });
+        if !rail && progress < 300 {
+            ffi::home_shade(self.x as i32, self.y as i32, self.width + 1, self.mark_h + 9, mix(775, 0, ease(progress, 300)));
+        }
+    }
+}
+
+fn camera(px: i32, rows: usize) -> i32 {
+    (px * 36 / rows.max(1) as i32).max(1)
+}

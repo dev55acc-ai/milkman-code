@@ -47,6 +47,7 @@ pub struct Modal {
     filter: Composer,
     items: Vec<Item>,
     words: Vec<String>, // each item in lower case, for the filter
+    providers: Vec<(String, String)>,
     shown: Vec<usize>,
     at: usize,
     top: usize,
@@ -86,6 +87,7 @@ impl Modal {
             filter: line,
             items: Vec::new(),
             words: Vec::new(),
+            providers: Vec::new(),
             shown: Vec::new(),
             at: 0,
             top: 0,
@@ -99,17 +101,30 @@ impl Modal {
     pub fn fill(&mut self, items: Vec<Item>, empty: &str) {
         self.words.clear();
         for item in items.iter() {
-            self.words.push(format!("{} {} {}", item.name, item.value, item.about).to_lowercase());
+            let words = if self.pick == Pick::Models {
+                let (_, id) = item.value.split_once('/').unwrap_or(("", item.value.as_str()));
+                format!("{} {}", item.name, id)
+            } else {
+                format!("{} {} {}", item.name, item.value, item.about)
+            };
+            self.words.push(words.to_lowercase());
         }
         self.items = items;
         self.note = empty.to_string();
         self.refilter();
         let mut i = 0;
-        while i < self.shown.len() {
+        while self.filter.text.is_empty() && i < self.shown.len() {
             if self.items[self.shown[i]].here {
                 self.at = i;
             }
             i += 1;
+        }
+    }
+
+    pub fn model_providers(&mut self, providers: &[(String, String)]) {
+        self.providers = providers.to_vec();
+        if !self.filter.text.is_empty() {
+            self.refilter();
         }
     }
 
@@ -136,12 +151,21 @@ impl Modal {
     fn refilter(&mut self) {
         let typed = self.filter.text.to_lowercase();
         let mut shown = Vec::new();
+        let terms: Vec<&str> = typed.split_whitespace().collect();
         for (i, words) in self.words.iter().enumerate() {
-            if typed.split_whitespace().all(|w| words.contains(w)) {
-                shown.push(i);
+            if self.pick == Pick::Models && !terms.is_empty() {
+                let item = &self.items[i];
+                let (provider, id) = item.value.split_once('/').unwrap_or(("", item.value.as_str()));
+                let name = self.providers.iter().find(|p| p.0 == provider).map_or("", |p| p.1.as_str());
+                if let Some((worst, sum)) = model_rank(words, provider, name, id, &terms) {
+                    shown.push((worst, sum, i));
+                }
+            } else if terms.iter().all(|w| words.contains(*w)) {
+                shown.push((0, 0, i));
             }
         }
-        self.shown = shown;
+        shown.sort();
+        self.shown = shown.into_iter().map(|r| r.2).collect();
         self.at = 0;
         self.top = 0;
     }
@@ -326,6 +350,34 @@ impl Modal {
         ffi::put(x + 2, y + h - 2, &clip(help, inner), theme::DIM, bg, theme::PLAIN, inner);
         Some(cursor)
     }
+}
+
+fn model_rank(words: &str, provider: &str, name: &str, id: &str, terms: &[&str]) -> Option<(usize, usize)> {
+    let provider = provider.to_lowercase();
+    let name = name.to_lowercase();
+    let id = id.to_lowercase();
+    let separators = |c: char| !c.is_alphanumeric();
+    let mut worst: usize = 0;
+    let mut sum = 0;
+    for term in terms.iter() {
+        let term = *term;
+        let rank = if let Some((prefix, model)) = term.split_once('/') {
+            if prefix == provider && id.starts_with(model) { 0 } else if id.starts_with(term) { 1 } else { return None; }
+        } else if words.split(separators).any(|w| w == term) {
+            0
+        } else if words.split(separators).any(|w| w.starts_with(term)) || id.starts_with(term) {
+            1
+        } else if words.contains(term) {
+            2
+        } else if provider == term || provider.split(separators).chain(name.split(separators)).any(|w| w == term) {
+            3
+        } else {
+            return None;
+        };
+        worst = worst.max(rank);
+        sum += rank;
+    }
+    Some((worst, sum))
 }
 
 fn line(item: &Item, on: bool, x: usize, y: usize, w: usize) {

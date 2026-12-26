@@ -61,7 +61,13 @@ void rt_screen_resize(int32_t cols, int32_t rows);     /* FFI */
 void rt_screen_clear(uint32_t bg);                     /* FFI */
 int32_t rt_screen_put(int32_t x, int32_t y, const uint8_t *text, size_t len,
                       uint32_t fg, uint32_t bg, int32_t attrs, int32_t max_w); /* FFI */
-void rt_screen_present(int32_t cx, int32_t cy);        /* FFI */
+int64_t rt_screen_present(int32_t cx, int32_t cy);     /* FFI, microseconds */
+void rt_galaxy(int32_t x, int32_t y, int32_t scale, int32_t angle, int32_t dim, int32_t radius,
+               int32_t top, int32_t bottom, int32_t right);
+void rt_home_shade(int32_t x, int32_t y, int32_t w, int32_t h, int32_t strength);
+void rt_wordmark(int32_t x, int32_t y, int32_t large, int32_t from_x, int32_t from_y, int32_t flight);
+void rt_wordmark_shade(int32_t x, int32_t y, int32_t large, int32_t strength);
+void rt_emblem(int32_t x, int32_t y, int32_t n, int32_t trail);
 void rt_write_all(int fd, const void *data, size_t len);
 
 /* ---- base64 / JSON ---- */

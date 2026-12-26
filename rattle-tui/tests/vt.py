@@ -34,16 +34,17 @@ class Screen:
         self.synced = 0
         self.kitty = 0
         self.rest = b""
+        self.on_frame = None
 
     def resize(self, cols, rows):
         self.cols, self.rows = cols, rows
         self.blank()
         self.x = self.y = 0
 
-    def blank(self):
+    def blank(self, style=PLAIN):
         self.cells = [[" "] * self.cols for _ in range(self.rows)]
-        self.styles = [[PLAIN] * self.cols for _ in range(self.rows)]
-        self.style = PLAIN
+        self.styles = [[style] * self.cols for _ in range(self.rows)]
+        self.style = style
 
     def feed(self, data):
         data = self.rest + data
@@ -74,6 +75,8 @@ class Screen:
             assert args in MODES, f"unknown mode {args}"
             self.modes[args] = final == "h"
             self.synced += args == "2026" and final == "h"
+            if args == "2026" and final == "l" and self.on_frame is not None:
+                self.on_frame(self)
         elif final == "u" and private in ("<", ">"):
             self.kitty += 1 if private == ">" else -1
         elif private == "" and final == "H":
@@ -82,7 +85,7 @@ class Screen:
             self.x, self.y = x - 1, y - 1
         elif private == "" and final == "J" and args == "2":
             self.clears += 1
-            self.blank()
+            self.blank(self.style)
         elif private == "" and final == "m":
             self.sgr([int(v or 0) for v in args.split(";")])
         else:
@@ -200,7 +203,7 @@ class Tui:
         """Wait until check, a string on screen or a function, holds."""
         ok = (lambda: check in self.screen.text()) if isinstance(check, str) else check
         start = time.time()
-        while not ok():
+        while self.screen.modes.get("2026") or not ok():
             if time.time() - start > seconds:
                 raise AssertionError(f"timed out waiting for {what or check!r}. Screen:\n{self.screen.text()}")
             self.pump(0.005)
