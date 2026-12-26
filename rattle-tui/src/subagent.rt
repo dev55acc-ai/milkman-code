@@ -23,13 +23,14 @@ pub struct Swarm {
     pub title: String,
     status: Status,
     agents: Vec<Agent>,
+    answers: Vec<(String, String)>,
 }
 
 const DEEPEST: usize = 8;
 
 impl Swarm {
     pub fn new(root: &str) -> Swarm {
-        Swarm { root: root.to_string(), title: String::new(), status: Status::Idle, agents: Vec::new() }
+        Swarm { root: root.to_string(), title: String::new(), status: Status::Idle, agents: Vec::new(), answers: Vec::new() }
     }
 
     /// Whether a session is the main one or below it.
@@ -85,6 +86,32 @@ impl Swarm {
 
     pub fn count(&self) -> usize {
         self.agents.len()
+    }
+
+    pub fn title_of(&self, id: &str) -> &str {
+        if id == self.root {
+            return &self.title;
+        }
+        self.agents.iter().find(|a| a.id == id).map_or("", |a| a.title.as_str())
+    }
+
+    pub fn children(&self) -> &[Agent] {
+        &self.agents
+    }
+
+    pub fn answer(&mut self, id: &str, text: &str) {
+        let excerpt: String = text.trim().lines().take(3).collect::<Vec<&str>>().join("\n").chars().take(600).collect();
+        if let Some(old) = self.answers.iter_mut().find(|a| a.0 == id) {
+            old.1 = excerpt;
+        } else {
+            self.answers.push((id.to_string(), excerpt));
+        }
+    }
+
+    pub fn child(&self, id: &str) -> Option<(Status, &str)> {
+        let a = self.agents.iter().find(|a| a.id == id)?;
+        let answer = self.answers.iter().find(|text| text.0 == id).map_or("", |text| text.1.as_str());
+        Some((a.status, answer))
     }
 
     /// The tree as rows of a list.

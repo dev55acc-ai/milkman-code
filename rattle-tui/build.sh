@@ -88,7 +88,7 @@ for c in "$here"/runtime/*.c; do
   cc -std=c11 -O2 -Wall -Wextra -fstack-protector-strong -c "$c" -o "$o"
   objs+=("$o")
 done
-cc imports.o "${objs[@]}" -o image
+cc imports.o "${objs[@]}" -lm -o image
 
 $R link milkman.rto "${objects[@]}" --unproved --crate-name milkman --output "$out" \
   --image "$work/image" --library-crates "$LIBS"

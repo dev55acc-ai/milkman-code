@@ -19,7 +19,7 @@ repository does the agent work: models, tools, sessions and permissions.
                     | app       state, event loop, commands                |
                     | protocol  API calls out, server events in            |
                     | modal  ask  markdown  tools  rows                    |
-                    | keys  input  viewport  layout  orbit  theme  ffi     |
+                    | keys  input  viewport  layout  scene  bench  ffi     |
                     +------------------------------------------------------+
 ~~~
 
@@ -69,8 +69,9 @@ composer and clips the galaxy to the right; narrower terminals omit it. Home sto
 after ten quiet seconds. Animation shares the 33 ms frame budget, samples the clock rather
 than counting frames, and finishes early after repeated presents over 90 ms.
 
-A prompt, opened session or transcript notice starts the 450 ms move into Chat. A cleared
-or new empty session returns Home. Chat puts art on its header and edges. A split gives
+A prompt, opened session or transcript notice starts the 450 ms move into Chat. The transcript
+appears once the galaxy reaches the header rule. `/clear` returns Home and keeps the edit index;
+a new session starts with an empty index. Chat puts art on its header and edges. A split gives
 Chat 58% and animates the workbench for 200 ms without rewrapping the transcript each
 frame. Below 104 columns it shows one pane at a time. The first edit or subagent can open
 the workbench at 116 columns until the user chooses a layout. File rows and diffs come
@@ -80,8 +81,9 @@ Questions and pickers get the keys first. Tab completes before it changes focus;
 returns to the composer, and text typed in the workbench goes to the composer. Resize
 keeps the draft, transcript anchor and workbench selection. PTY tests cover scene timing,
 input during motion, focus, real data, tiny resizes, busy and idle writes, and echo under
-load. Runtime tests check art sampling and differential output; the capture tool uses the
-same PTY screen to record the scenes.
+load. Runtime tests check art sampling and differential output. `tools/capture.py` uses the
+same PTY screen to record PNGs and a video. The intro check measures bytes and present time
+with the runtime's optional `MILKMAN_FRAME_LOG` trace.
 
 ## C and Rattle
 
@@ -116,7 +118,9 @@ Only `src/ffi.rt` contains `unsafe`. The rules for the boundary:
 | `mention.rt` | The file list behind `@`, and the files a prompt names |
 | `secret.rt` | The box that takes a provider key |
 | `ask.rt` | Permission cards and question forms |
-| `layout.rt`, `orbit.rt`, `theme.rt` | One frame: header, body, menu, composer, status |
+| `scene.rt` | Scene clock and camera, Home geometry and motion budget |
+| `workbench.rt` | Split and focus state, edit index, selected diff and live sections |
+| `layout.rt`, `theme.rt` | One frame: header, body, menu, composer, status |
 
 ## Markdown and cards
 

@@ -8,6 +8,7 @@ server. Homes and folders are temporary, no key is used and nothing is billed.""
 import base64
 import json
 import os
+import re
 import signal
 import subprocess
 import sys
@@ -61,8 +62,9 @@ def gone(pid, seconds=5):
 class Live:
     """The TUI with the real server, in a folder whose model is a local fake."""
 
-    def __init__(self, **config):
+    def __init__(self, intro=False, **config):
         self.config = config
+        self.intro = intro
 
     def __enter__(self):
         self.dir = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
@@ -85,9 +87,12 @@ class Live:
         subprocess.run(["git", "init", "-q", self.work], check=True)  # the server tracks changes with Git
         with open(f"{self.work}/opencode.json", "w") as f:
             json.dump(config, f)
-        self.t = Tui([BIN], env(home, MILKMAN_BIN=MILKMAN), cwd=self.work)
+        self.t = Tui([BIN] if self.intro else [BIN, "--no-intro"], env(home, MILKMAN_BIN=MILKMAN), cwd=self.work)
+        if self.intro:
+            self.t.wait(lambda: self.t.screen.synced and self.t.children(), 1.2, "server child during the intro")
+            assert not self.t.screen.modes.get("25") and "Ask for anything" not in self.t.screen.text()
         self.t.wait("● LIVE", 40)
-        self.t.wait("ses_", 20)
+        self.t.wait(lambda: bool(re.search(r"#\w+", self.t.screen.lines()[0])), 20, "a session in Home")
         (self.server,) = self.t.children()
         return self
 
@@ -98,22 +103,54 @@ class Live:
 
 
 class Attached:
-    def __init__(self, **env):
+    def __init__(self, cols=100, rows=30, **env):
         self.env = env
+        self.cols, self.rows = cols, rows
 
     def __enter__(self):
         self.dir = tempfile.TemporaryDirectory()
         self.m = Mock()
-        self.t = Tui([BIN, "--server", self.m.url], env(self.dir.name, OPENCODE_PASSWORD="mock-pass", **{k: v.replace("{url}", self.m.url) for k, v in self.env.items()}), cwd=self.dir.name)
+        self.t = Tui([BIN, "--no-intro", "--server", self.m.url], env(self.dir.name, OPENCODE_PASSWORD="mock-pass", **{k: v.replace("{url}", self.m.url) for k, v in self.env.items()}), self.cols, self.rows, cwd=self.dir.name)
         self.t.cwd = self.dir.name
         self.t.wait("● LIVE")
-        self.t.wait(SID)
+        self.t.wait("#mock")
         return self.t, self.m
 
     def __exit__(self, *a):
         self.t.close()
         self.m.shutdown()
         self.dir.cleanup()
+
+
+def session_id(t):
+    t.send("/status\r")
+    t.wait(lambda: bool(re.search(r"\bses_\w+", t.screen.text())), 5, "a full session id in /status")
+    sid = re.search(r"\bses_\w+", t.screen.text())[0]
+    t.send("\x1b")
+    closed(t)
+    return sid
+
+
+def draft_rows(t):
+    cells = t.screen.cells
+    for y, row in enumerate(cells):
+        for x in range(len(row) - 1):
+            if row[x:x + 2] != ["│", ">"]:
+                continue
+            edge = row.index("│", x + 2)
+            values = []
+            for v in cells[y:]:
+                if v[x] != "│":
+                    break
+                values.append("".join(v[x + 3:edge]).rstrip())
+            if values == ["Ask for anything"]:
+                values = [""]
+            return x + 3, y, values
+    return 0, 0, []
+
+
+def draft(t):
+    return "\n".join(draft_rows(t)[2])
 
 
 def live():
@@ -125,7 +162,7 @@ def live():
         with open(f"/proc/{l.server}/environ") as f:
             password = dict(v.split("=", 1) for v in f.read().split("\0") if "=" in v)["OPENCODE_PASSWORD"]
         assert len(password) == 64 and password not in " ".join(argv)
-        sid = next(w for w in l.t.screen.lines()[0].split() if w.startswith("ses_"))
+        sid = session_id(l.t)
         l.t.send("/connect\r")
         l.t.wait("Connected to milkman 3")  # the version comes from /api/info
         url = listening(l.server)
@@ -203,7 +240,10 @@ def no_clears():
     """no ESC[2J after the first frame, across animation, typing, streaming and scrolling"""
     with Attached() as (t, m):
         t.pump(1)
-        t.send("scroll\r")
+        t.send("go\r")
+        t.wait("tok99 naïve 日本語 done.")
+        t.wait(" ready")
+        t.send("/clear\rscroll\r")
         t.wait("row 199")
         t.send("\x1b[5~\x1b[5~abc")
         t.pump(0.3)
@@ -221,9 +261,9 @@ def no_clears():
 def editing():
     """UTF-8 typing, Left/Right/Home/End/Backspace/Delete, words, multi-line, paste, history"""
     with Attached() as (t, m):
-        line = lambda: t.screen.lines()[-2][3:]
+        line = lambda: draft(t)
         def expect(text, x):
-            t.wait(lambda: line() == text and t.cursor() == (3 + x, 28), 3, f"{text!r} with the cursor at {x}, not {line()!r} {t.cursor()}")
+            t.wait(lambda: line() == text and t.cursor() == (draft_rows(t)[0] + x, draft_rows(t)[1]), 3, f"{text!r} with the cursor at {x}, not {line()!r} {t.cursor()}")
         t.send("héllo 世界 e\u0301")
         expect("héllo 世界 e\u0301", 12)
         t.send("\x1b[D\x1b[D\x1b[D")
@@ -245,15 +285,15 @@ def editing():
             t.pump(0.01)
         expect("é世", 3)
         t.send("\x15a\x1b\rb\x1b[13;2uc\x0ad")  # Alt-Enter, Shift-Enter, Ctrl-J
-        t.wait(lambda: [v.strip() for v in t.screen.lines()[-5:-1]] == ["> a", "b", "c", "d"], 3, "four lines")
+        t.wait(lambda: line() == "a\nb\nc\nd", 3, "four lines")
         t.send("\x1b[A\x1b[AX")
-        t.wait(lambda: t.screen.lines()[-4].strip() == "bX", 3, "Up within the text")
+        t.wait(lambda: line() == "a\nbX\nc\nd", 3, "Up within the text")
         t.send(CTRL_C + "\x1b[200~x\r\ny\x1b[2")
         t.pump(0.1)
         t.send("01~z\r")
         t.wait(lambda: m.bodies == ["x\nyz"], 3, f"the pasted prompt, not {m.bodies}")
         t.send("draft\x1b[A")
-        t.wait(lambda: "> x" in t.screen.lines()[-3] and "yz" in line(), 3, "history")
+        t.wait(lambda: line() == "x\nyz", 3, "history")
         t.send("\x1b[B\x1b[B")
         expect("draft", 5)
         t.send("\x15/mo\t")
@@ -289,14 +329,14 @@ def streaming():
         for c in "typing while it streams":
             typed += c
             t.send(c)
-            slowest = max(slowest, t.wait(lambda: t.screen.lines()[-2][3:] == typed.rstrip(), 2, f"{typed!r}"))
+            slowest = max(slowest, t.wait(lambda: draft(t) == typed.rstrip(), 2, f"{typed!r}"))
             t.pump(0.03)
         assert not m.done.is_set(), "the stream ended before the typing did"
         assert "working" in t.screen.lines()[-1]
         t.wait("tok99 naïve 日本語 done.")
         t.wait("1.2k in  34 out  $0.0601")
         t.wait(lambda: t.screen.lines()[-1].startswith(" ready"), 3, "the end of the turn")
-        assert t.screen.lines()[-2] == " > typing while it streams"
+        assert draft(t) == "typing while it streams"
         shown, clears = t.screen.lines(), t.screen.clears
         t.p.send_signal(signal.SIGWINCH)  # redraws every cell
         t.wait(lambda: t.screen.clears == clears + 1, 3, "a full redraw")
@@ -321,7 +361,7 @@ def flood():
             assert time.time() - start < 60, "the flood never ended"
             typed += "x"
             t.send("x")
-            slowest = max(slowest, t.wait(lambda: t.screen.lines()[-2][3:] == typed, 5, "an echo"))
+            slowest = max(slowest, t.wait(lambda: draft(t) == typed, 5, "an echo"))
             echoes += 1
             t.pump(0.02)
             if len(typed) == 60:
@@ -443,7 +483,7 @@ def model_picker():
         assert "200.0k context  $3.00 in $15.00 out" in t.screen.text()
         assert t.screen.look("Model 42")[1] == PICK and t.screen.look("Model 420")[1] != PICK
         t.send("\x1b[B\x1b[B\x1b[A")
-        t.wait(lambda: t.screen.look("Model 142")[1] == PICK, 3, "the arrows")
+        t.wait(lambda: t.screen.look("Model 420")[1] == PICK, 3, "prefix match next, using the arrows")
         t.send("\x1b[6~\x1b[6~")
         t.wait(lambda: t.screen.look("Model 442")[1] == PICK, 3, "PgDn")
         t.send("\x7f\x7f\x7f zz")
@@ -484,17 +524,17 @@ def session_picker():
         t.send("parser\r")
         t.wait("Stopped.")
         text = t.screen.text()
-        assert "ses_old" in t.screen.lines()[0]
+        assert "Fix the 日本語 parser" in t.screen.lines()[0]
         assert text.count("> old prompt 409") == 1, text
         assert "│ An old thought" in text and "● An old reply" in text and "✓ edit  a.c  +1 -1" in text and "✗ read  b.c" in text
         assert "hello from the first" not in text and "5 in  6 out  $0.5000" in text
         assert sum("ses_old/message" in v for v in m.log) == 3, m.log
         t.send("\x1b[5~" * 60)
         t.wait("> old prompt 0")
-        assert t.screen.lines()[2:6] == [" > old prompt 0", "", " > old prompt 1", ""], t.screen.text()
+        assert t.screen.lines()[2:6] == ["▌> old prompt 0", "", "▌> old prompt 1", ""], t.screen.text()
         m.event("session.text.delta", assistantMessageID="x", ordinal=0, delta="for the other session")
         t.send("/new\r")
-        t.wait("ses_new1")
+        t.wait("#new1")
         t.wait("Ask for anything")
         assert m.creates[-1]["model"] == {"id": "vendor/model-x", "providerID": "mock"}, m.creates
         assert "old prompt" not in t.screen.text() and "for the other" not in t.screen.text()
@@ -519,7 +559,7 @@ def markdown():
         assert "Some bold words and slanted ones with inline_code(), but 2 * 3 * 4 and snake_case_name stay." in text
         y, x = s.find("• first point")
         assert s.lines()[y + 1].startswith(" " * (x + 2)) and s.lines()[y + 1][x + 2] != " ", "a hanging indent"
-        assert "1. numbered" in text and "#" not in text and "`" not in text
+        assert "1. numbered" in text and "#" not in "\n".join(s.lines()[2:]) and "`" not in text
         y, x = s.find("╭─ rust ─")
         assert row_styles(s, "fn main() { **not bold** }")[1] == {CODE_BG} and s.lines()[y + 1][x] == "│" and s.lines()[y + 2][x] == "╰"
         assert s.styles[y + 1][s.cols - 2][1] == CODE_BG, "the panel is as wide as the text"
@@ -555,6 +595,8 @@ def diffs():
         assert "index 1..2" not in s.text() and "+++ b/" not in s.text()
         t.send("/clear\redit\r")
         t.wait("✗ shell  make")  # it exited with 2
+        t.wait("Exit code: 2")
+        t.wait(" ready")
         assert "✓ edit  src/main.rs  +2 -1" in s.text() and "✓ write  big.txt  +40 -0" in s.text()
         assert row_styles(s, "-    old();") == ({RED, IDENT, CODE}, {DEL_BG}) and row_styles(s, "+    more();") == ({GREEN, IDENT, CODE}, {ADD_BG})
         assert "… 30 more lines  Ctrl-O shows all" in s.text() and "Exit code: 2" in s.text() and "line 25" not in s.text()
@@ -709,7 +751,7 @@ def live_work():
         shown = t.screen.text()
         for want in ("✓ write  a.txt  +2 -0", "✓ edit  a.txt  +2 -1", "✓ shell  echo from the shell", "│ from the shell", "Pick: Right"):
             assert want in shown, f"{want!r} isn't in\n{shown}"
-        sid = next(w for w in t.screen.lines()[0].split() if w.startswith("ses_"))
+        sid = session_id(t)
         t.send("/clear\r/diff\r")
         t.wait("± a.txt  +3 -0  added")
         assert t.screen.look("+one") == (GREEN, ADD_BG, PLAIN[2])
@@ -721,8 +763,9 @@ def live_work():
         t.wait("Now using fake/other.")
         assert "fake/other" in t.screen.lines()[0]
         t.send("/new\r")
-        t.wait(lambda: "ses_" in t.screen.lines()[0] and sid not in t.screen.lines()[0], 10, "a new session")
-        assert "fake/other" in t.screen.lines()[0]
+        t.wait(lambda: "@ files" in t.screen.text() and re.search(r"#\w+", t.screen.lines()[0]) and "#" + sid[-6:] not in t.screen.lines()[0], 10, "a new session")
+        assert session_id(t) != sid
+        assert "fake/other" in t.screen.text()
         t.send("/sessions\r")
         t.wait(sid[:16])
         t.send(sid + "\r")
@@ -846,7 +889,7 @@ def swarm():
         t.wait("Found three so far.")
         text = s.text()
         assert "> Find every parser entry point." in text and "Splitting the work" not in text, text
-        assert "↳ explore" in s.lines()[0] and "ses_kid1" in s.lines()[0] and "Esc back to the main session" in text
+        assert "↳ explore" in s.lines()[0] and "Map the parser" in s.lines()[0] and "Esc back to the main session" in text
         m.event("session.text.delta", sessionID="ses_kid1", assistantMessageID="msg_k", ordinal=0, delta="Live from the child")
         t.wait("Live from the child")
         m.event("permission.asked", id="per_k", sessionID="ses_kid2", action="shell", resources=["ls"])
@@ -856,7 +899,7 @@ def swarm():
         t.wait(lambda: "POST /api/session/ses_kid2/permission/per_k/reply" in m.log, 3, "the answer")
         t.send("\x7f")
         t.wait("> swarm")
-        assert "ses_mock" in s.lines()[0] and "Found three" not in s.text() and "↳" not in s.text(), s.text()
+        assert "First session" in s.lines()[0] and "Found three" not in s.text() and "↳" not in s.text(), s.text()
         for back in ("\x1b", "/swarm\r"):
             t.send("\x07")  # Ctrl-G
             t.wait("Enter open its transcript")
@@ -864,7 +907,7 @@ def swarm():
             t.wait("Found three so far.")
             t.send("draft\x7f\x7f\x7f\x7f\x7f")
             t.pump(0.1)
-            assert "ses_kid1" in s.lines()[0], "Backspace that deletes text must not leave"
+            assert "Map the parser" in s.lines()[0], "Backspace that deletes text must not leave"
             t.send(back)
             t.wait("> swarm")
         m.child_done("ses_kid1")
@@ -907,7 +950,7 @@ def agents():
         t.send("/agent plan\r")
         t.wait(lambda: m.bodies[-1] == {"agent": "plan"}, 3, "the switch")
         t.send("/new\r")
-        t.wait("ses_new1")
+        t.wait("#new1")
         assert m.creates[-1]["agent"] == "plan", m.creates
         one_clear(t)
 
@@ -919,7 +962,7 @@ def mentions():
         for path in ("src/parser.rs", "src/lexer.rs", "src/日本 x.md", "docs/parser.md", "node_modules/parser.js", ".git/parser", "target/parser.o"):
             os.makedirs(os.path.dirname(f"{root}/{path}"), exist_ok=True)
             open(f"{root}/{path}", "w").close()
-        line = lambda: s.lines()[-2][3:]
+        line = lambda: draft(t)
         t.send("a@b ")
         t.pump(0.1)
         assert "src/lexer.rs" not in s.text(), "an address isn't a mention"
@@ -934,7 +977,7 @@ def mentions():
         t.wait(lambda: s.look("parser.rs")[1] == PICK, 3, "Down")
         t.send("\t")
         t.wait(lambda: line() == "a@b look at @src/parser.rs", 3, "the path")
-        assert "of 4 files" not in s.text() and t.cursor()[0] == 3 + 27
+        assert "of 4 files" not in s.text() and t.cursor()[0] == draft_rows(t)[0] + 27
         t.send("and @x.m")
         t.wait("1 of 4 files")
         t.send("\r")
@@ -1000,7 +1043,7 @@ def connecting():
         t.send("\x15/connect openrouter sk-typed\r")
         t.wait("Don't type a key after the command")
         t.send("\x1b[A")
-        t.wait(lambda: s.lines()[-2].strip() == "> /connect list", 3, "a history without the key")
+        t.wait(lambda: draft(t) == "/connect list", 3, "a history without the key")
         one_clear(t)
 
 
@@ -1015,7 +1058,7 @@ def credits():
                 t.wait(lambda: m.account, 5, "the request")
                 for i in range(1, 11):
                     t.send("x")
-                    slowest = max(slowest, t.wait(lambda: t.screen.lines()[-2] == " > " + "x" * i, 2, "the echo"))
+                    slowest = max(slowest, t.wait(lambda: draft(t) == "x" * i, 2, "the echo"))
                 assert "MilkMan balance" not in t.screen.text() and "accept" not in t.screen.text(), "the reply came before the typing"
                 assert m.account == ["Bearer " + key]
                 echo = slowest
@@ -1259,10 +1302,354 @@ def live_setup():
         one_clear(t)
 
 
+def raw_tui(m, home, *flags, cols=120, rows=40, **extra):
+    m.created = 0  # each client is a fresh fixture; the mock's canned turns target SID
+    return Tui([BIN, *flags, "--server", m.url], env(home, OPENCODE_PASSWORD="mock-pass", **extra), cols, rows, cwd=home)
+
+
+def intro_scenes():
+    """intro moves real art at 120x40, starts the server alongside, settles into Home and goes silent"""
+    with Live(intro=True) as live:
+        assert live.t.children() == [live.server]
+    with tempfile.TemporaryDirectory() as home:
+        m = Mock()
+        log = f"{home}/frames"
+        t = raw_tui(m, home, MILKMAN_FRAME_LOG=log)
+        start = time.monotonic()
+        try:
+            t.wait(lambda: t.screen.synced >= 2)
+            first = t.screen.lines()
+            assert not t.screen.modes.get("25") and "MilkMan" not in t.screen.text()
+            t.pump(.37)
+            second = t.screen.lines()
+            changed = sum(a != b for row1, row2 in zip(first, second) for a, b in zip(row1, row2))
+            assert changed > 500, changed  # glyphs move to different cells, independently of palette changes
+            assert "POST /api/session" in m.log and "● LIVE" not in t.screen.text()
+            t.wait(lambda: t.screen.modes.get("25") and draft(t) == "" and "#mock" in t.screen.lines()[0], 4, "Home with the composer")
+            elapsed = time.monotonic() - start
+            assert 2.4 <= elapsed <= 3.1, elapsed
+            frame = t.screen.lines()
+            left = [r[:71].rstrip() for r in frame[2:]]
+            frames = [tuple(map(int, ln.split())) for ln in open(log)]
+            intro = [f for f in frames if f[0] - frames[0][0] < 2_600_000]
+            assert 50 < len(intro) <= 87, len(intro)
+            t.pump(.16)
+            assert [r[:71].rstrip() for r in t.screen.lines()[2:]] == left and t.screen.lines() != frame
+            one_clear(t)
+            t.pump(10.2)
+            idle = len(t.raw)
+            t.pump(.65)
+            assert idle == len(t.raw), "Home wrote after its idle deadline"
+            reduced = raw_tui(m, home, MILKMAN_REDUCED_MOTION="1")
+            try:
+                reduced.wait("Ask for anything")
+                reduced.wait("mock/vendor/model-x")
+                assert [r[:71].rstrip() for r in reduced.screen.lines()[2:]] == left
+                assert reduced.screen.lines()[2:] == frame[2:], "the last Intro frame is the static Home composition"
+            finally:
+                reduced.close()
+            sizes = [f[1] for f in intro]
+            return f"{len(sizes)} intro frames, {min(sizes)}–{max(sizes)} bytes/frame (mean {sum(sizes) // len(sizes)}), worst present {max(f[2] for f in intro) / 1000:.1f} ms, idle 0 bytes"
+        finally:
+            t.close()
+            m.shutdown()
+
+
+def intro_input():
+    """intro: skips without losing a key, UTF-8 or paste; Ctrl-C quits; flags, replay, and tiny resize"""
+    with tempfile.TemporaryDirectory() as home:
+        m = Mock()
+        try:
+            for keys, wanted in (("a", "a"), ("é界", "é界"), ("\x1b[200~paste\r\n世界\x1b[201~", "paste\n世界"), (CTRL_C, None)):
+                t = raw_tui(m, home)
+                try:
+                    t.wait(lambda: t.screen.synced >= 1)
+                    assert not t.screen.modes.get("25")
+                    for b in keys.encode():
+                        t.send(bytes([b]))
+                        t.pump(.003)
+                    if wanted is None:
+                        assert t.exit(2) == 0
+                        t.assert_restored()
+                    else:
+                        t.wait(lambda: draft(t) == wanted, .8, "the first input in Home")
+                        one_clear(t)
+                finally:
+                    t.close()
+            for flags, options in ((["--no-intro"], {}), ([], {"MILKMAN_NO_INTRO": "1"}), ([], {"MILKMAN_REDUCED_MOTION": "1"})):
+                t = raw_tui(m, home, *flags, **options)
+                try:
+                    t.wait("Ask for anything", .8)
+                    assert t.screen.modes.get("25")
+                    if options.get("MILKMAN_REDUCED_MOTION"):
+                        t.wait("mock/vendor/model-x")
+                        t.pump(.12)
+                        n = len(t.raw)
+                        t.pump(.45)
+                        assert n == len(t.raw)
+                        t.send("/intro\r")
+                        t.pump(.15)
+                        assert t.screen.modes.get("25") and draft(t) == ""
+                        t.send("stop me\r")
+                        t.wait("going on")
+                        edge = t.screen.cells[1][:]
+                        t.pump(.32)
+                        assert t.screen.cells[1] == edge
+                        t.send(CTRL_C)
+                        t.wait("Stopped.")
+                finally:
+                    t.close()
+            t = raw_tui(m, home)
+            try:
+                t.wait(lambda: t.screen.synced >= 1)
+                t.resize(1, 1)
+                t.wait(lambda: t.screen.clears == 2)
+                t.send("t")
+                t.resize(120, 36)
+                t.wait(lambda: draft(t) == "t")
+                t.send("\x15scroll\r")
+                t.wait("row 199")
+                t.wait(" ready")
+                t.send("draft 雪\x1b\r/intro\r")
+                t.wait(lambda: not t.screen.modes.get("25") and "row 199" not in t.screen.text(), 1.0, "replayed intro")
+                t.wait("row 199", 4)
+                assert draft(t) == "draft 雪"
+            finally:
+                t.close()
+            t = raw_tui(m, home, cols=59, rows=15)
+            try:
+                t.wait("Ask for anything", .8)
+                assert t.screen.modes.get("25")
+            finally:
+                t.close()
+        finally:
+            m.shutdown()
+
+
+def slow_intro():
+    """terminal backpressure drops late intro frames and jumps to Home"""
+    with tempfile.TemporaryDirectory() as home:
+        m = Mock()
+        log = f"{home}/frames"
+        t = raw_tui(m, home, MILKMAN_FRAME_LOG=log)
+        start = time.monotonic()
+        try:
+            t.pump(.42)
+            frames = []
+            t.screen.on_frame = lambda _: frames.append(time.monotonic())
+            for _ in range(6):
+                count_before = len(frames)
+                time.sleep(.15)
+                deadline = time.monotonic() + .5
+                while len(frames) == count_before:
+                    assert time.monotonic() < deadline, "the blocked frame never arrived"
+                    t.pump(0)
+                if "Ask for anything" in t.screen.text():
+                    break
+            t.wait("Ask for anything", .65)
+            took = time.monotonic() - start
+            assert took < 2.1, took
+            costs = [int(line.split()[2]) for line in open(log)]
+            assert any(all(v > 90_000 for v in costs[i:i + 3]) for i in range(len(costs) - 2)), costs
+            one_clear(t)
+            return f"Home after {took:.2f}s with a {max(costs) / 1000:.0f} ms blocked present"
+        finally:
+            t.close()
+            m.shutdown()
+
+
+def workspace():
+    """Home-to-Chat typing, real edit aggregation and diff, auto-open, layout commands, focus and resize"""
+    with Attached(120, 36) as (t, m):
+        s = t.screen
+        left = lambda: "\n".join(row[:s.cols * 58 // 100] for row in s.lines()[2:])
+        right = lambda: "\n".join(row[s.cols * 58 // 100:] for row in s.lines()[2:-1])
+        t.send("scroll\r")
+        t.pump(.11)
+        t.send("during")
+        t.wait(lambda: draft(t) == "during" and draft_rows(t)[1] < 33, .35, "echo while the composer moves")
+        t.wait("row 199")
+        t.wait(" ready")
+        assert draft(t) == "during" and draft_rows(t)[1] == 33
+        t.send("\x15")
+        m.event("session.execution.started")
+        m.tool("one", "edit", {"path": "src/a.rs", "oldString": "old();", "newString": "new();"})
+        t.wait(lambda: "EDITS" in right() and "+new();" in right(), 3, "auto-opening live edit")
+        m.tool_result("one", "Edited src/a.rs")
+        m.tool("bad", "write", {"path": "failed.txt", "content": "wrong"})
+        m.event("session.tool.failed", id="bad", error={"message": "not written"})
+        m.tool("two", "edit", {"path": "src/a.rs", "oldString": "new();", "newString": "latest();\nextra();"})
+        m.tool_result("two", "Edited again")
+        m.tool("three", "write", {"path": "many.txt", "content": "".join(f"example {i}\n" for i in range(75))})
+        m.tool_result("three", "Wrote the file")
+        m.event("session.execution.succeeded")
+        t.wait(lambda: "src/a.rs" in right() and "DIFF  /  many.txt" in right() and "+3 -2" in right(), 3, "two edits aggregated, newest selected")
+        assert "failed.txt" not in right()
+        m.child("ses_work", "explore", "Read parser fixtures")
+        m.add("user", "ses_work", text="List parser fixtures")
+        m.add("assistant", "ses_work", content=[{"type": "text", "text": "Parser fixtures found."}])
+        m.mcp_set("docs", "connected")
+        t.wait(lambda: "Read parser fixtures" in right() and "docs" in right(), 4, "real agents and MCP rows")
+        # The comet reaches both the rule and the spine, and becomes silent after both sessions settle.
+        samples = []
+        for _ in range(30):
+            t.pump(.1)
+            x = s.cols * 58 // 100
+            samples.append((tuple(s.cells[1]), tuple(r[x] for r in s.cells[2:-1])))
+        assert len({a for a, _ in samples}) > 5 and len({b for _, b in samples}) > 3
+        m.child_done("ses_work")
+        t.wait(lambda: "○ idle" in right() and "◆ 1 agent" not in s.lines()[0], 3, "child to settle")
+        t.pump(.1)
+        idle = len(t.raw)
+        t.pump(.55)
+        assert len(t.raw) == idle
+        one_clear(t)
+
+        t.send("\t\x1b[B")
+        t.wait(lambda: "DIFF  /  src/a.rs" in right() and "latest();" in right(), 3, "Tab and Down choose a file")
+        assert "WORKBENCH FOCUS" in s.text()
+        at = s.cols * 58 // 100
+        y = next(i for i, row in enumerate(s.lines()) if "+latest();" in row[at:])
+        x = s.lines()[y].index("+latest();", at)
+        assert {bg for _, bg, _ in s.styles[y][x:x + len("+latest();")]} == {ADD_BG}
+        t.send("\x1b[A\r\x1b[F")
+        t.wait(lambda: "example 74" in right() and "EDITS" not in right(), 3, "Enter expands and End scrolls")
+        t.resize(80, 24)
+        t.wait(lambda: "WORKBENCH" in s.lines()[-1] and "DIFF  /  many.txt" in s.text() and "example 74" in s.text(), 3, "narrow focused pane")
+        t.resize(1, 1)
+        t.pump(.12)
+        assert t.p.poll() is None
+        t.resize(120, 36)
+        t.wait(lambda: "WORKBENCH FOCUS" in s.lines()[-1] and "DIFF  /  many.txt" in right() and "example 74" in right(), 3, "selection, scroll and focus restored")
+        t.send("\x1b[5~")
+        t.wait(lambda: "example 74" not in right(), 3, "PgUp scrolls the file")
+        t.send("\x1b[H")
+        t.wait(lambda: "example 0" in right(), 3, "Home scrolls to the top of the file")
+        t.send("é")
+        t.wait(lambda: draft(t) == "é", 2, "typing returns to chat and inserts the character")
+        t.send("\t\r\x1b[B\x1b[B\x1b[B\x1b[B\r")
+        t.wait("MCP servers")
+        assert "> docs" in s.text() and "● connected" in s.text()
+        t.send("\x1b")
+        closed(t)
+        t.send("\x1b")
+        t.wait(lambda: draft(t) == "é" and "WORKBENCH FOCUS" not in s.text(), 2, "Esc returns focus")
+        t.send("\x15/focus\r")
+        t.wait(lambda: "EDITS" not in right(), 3, "focus closes the split")
+        t.send("/split\r")
+        t.wait(lambda: "EDITS" in right(), 3, "split reopens it")
+        t.send("\x14")
+        t.wait(lambda: "EDITS" not in right(), 3, "Ctrl-T closes it")
+        t.pump(.22)
+        t.resize(80, 24)
+        t.wait(lambda: "Ask for anything" in s.text() and s.clears == 5, 3, "narrow chat redraw")
+        t.send("\x14")
+        t.wait("DIFF  /  src/a.rs")
+        t.send("\x14")
+        t.wait("Ask for anything")
+        assert "EDITS" not in s.text() and "example 0" in left()
+        t.send("\x14\x1b[A\r")
+        t.wait("Parser fixtures found.")
+        assert "↳ explore" in s.lines()[0]
+
+
+def auto_agent():
+    """a subagent opens wide split once; a user layout choice wins; /clear keeps the edit index"""
+    for explicit in (False, True):
+        with Attached(116, 30) as (t, m):
+            if explicit:
+                t.send("/focus\r")
+                t.pump(.1)
+            m.child("ses_work", "explore", "Gather parser examples")
+            t.wait("◆ 1 agent")
+            t.pump(.5)
+            assert ("AGENTS" in t.screen.text()) == (not explicit)
+            m.child_done("ses_work")
+            m.tool("one", "edit", {"path": "src/a.rs", "oldString": "old();", "newString": "new();"})
+            m.tool_result("one", "Edited")
+            t.wait("✓ edit  src/a.rs")
+            t.send("/clear\r")
+            t.wait(lambda: "@ files" in t.screen.text(), 3, "Home after clearing the transcript")
+            t.send("/split\r")
+            t.wait("DIFF  /  src/a.rs")
+            assert "+new();" in t.screen.text()
+
+
+def workspace_flood():
+    """split keeps keystroke echo under a token flood and writes zero bytes once idle"""
+    with Attached(120, 36) as (t, m):
+        t.send("/split\r")
+        t.wait("Edits appear as tools change files.")
+        t.send("flood\r")
+        t.wait("● w0", 20)
+        typed, slowest = "", 0
+        while not m.done.is_set() and len(typed) < 48:
+            typed += "x"
+            t.send("x")
+            slowest = max(slowest, t.wait(lambda: draft(t) == typed, 2, "a split echo"))
+            t.pump(.02)
+        assert len(typed) >= 5 and slowest < .25, (len(typed), slowest)
+        t.wait(f"w{m.FLOOD - 1} end", 20)
+        t.wait(" ready")
+        t.pump(.12)
+        idle = len(t.raw)
+        t.pump(.42)
+        assert len(t.raw) == idle
+        one_clear(t)
+        return f"worst of {len(typed)} echoes: {slowest * 1000:.1f} ms"
+
+
+def subagent_preview():
+    """subagent card shows its task, live state and answer; Ctrl-O reveals the original output"""
+    with Attached() as (t, m):
+        m.event("session.execution.started")
+        m.tool("delegate", "subagent", {"agent": "explore", "description": "Trace the parser", "prompt": "Find it"})
+        m.child("ses_trace", "explore", "Trace the parser")
+        m.tool_result("delegate", "The subagent is working in the background (sessionID: ses_trace).\nDO NOT sleep, poll, or duplicate this subagent's work.")
+        t.wait("explore · running · Trace the parser")
+        assert "DO NOT sleep" not in t.screen.text()
+        m.event("session.text.ended", sessionID="ses_trace", assistantMessageID="child_answer", ordinal=0, text="The parser starts in cli.rs.")
+        m.child_done("ses_trace")
+        m.event("session.execution.succeeded")
+        t.wait("explore · done · Trace the parser")
+        t.wait("The parser starts in cli.rs.")
+        t.send("\x0f")
+        t.wait("DO NOT sleep, poll")
+        t.send("\x0f")
+        t.wait(lambda: "DO NOT sleep" not in t.screen.text(), 3, "collapse raw instructions")
+        one_clear(t)
+
+
+def model_rank():
+    """model search ranks id/name prefixes ahead of substrings and matches only whole provider words"""
+    with Attached() as (t, m):
+        m.models = [{"id": f"m{i}", "name": f"Other {i}", "providerID": "milkman"} for i in range(495)]
+        m.models += [{"id": "skim", "name": "Oatmilk Extended", "providerID": "cows"},
+                     {"id": "vendor/milky-mini", "name": "Dairy Mini", "providerID": "cows"},
+                     {"id": "barista", "name": "Milk Barista", "providerID": "cows"}]
+        m.providers += [{"id": "milkman", "name": "MilkMan AI", "activation": "enabled"}]
+        t.send("/models milk\r")
+        t.wait("3 of 498")
+        s = t.screen
+        assert s.find("Milk Barista")[0] < s.find("Dairy Mini")[0] < s.find("Oatmilk Extended")[0]
+        t.send("\x15milkman")
+        t.wait("495 of 498")
+        t.send("\x15AI")
+        t.wait(lambda: "> AI" in s.text() and "496 of 498" in s.text(), 3, "provider display name whole word")
+        assert s.find("Dairy Mini")[0] < s.find("Other 0")[0], "provider matches rank below model substrings"
+        t.send("\x15cows/milk")
+        t.wait("Nothing matches.")
+        t.send("\x15cows/vendor/milk")
+        t.wait("1 of 498")
+        assert s.look("Dairy Mini")[1] == PICK
+        one_clear(t)
+
+
 for test in (live, live_reply, no_clears, editing, resizing, streaming, flood, scrolling, stopping,
              permissions, failures, hostile, server_dies, no_orphans, model_picker, session_picker,
              markdown, diffs, hotkeys, forms, resync, small_windows, live_work, highlighting, tables,
-             swarm, agents, mentions, connecting, credits, live_swarm, mcp, lsp, status, live_setup):
+             swarm, agents, mentions, connecting, credits, live_swarm, mcp, lsp, status, live_setup,
+             intro_scenes, intro_input, slow_intro, workspace, auto_agent, workspace_flood, subagent_preview, model_rank):
     if len(sys.argv) < 4 or test.__name__ in sys.argv[3:]:
         check(test)
 print(f"{sum(results)} of {len(results)} terminal checks passed")

@@ -6,13 +6,17 @@
  *
  * Text from a model or a tool is untrusted. Control characters never reach the
  * terminal: put() replaces them, so an escape sequence shows as plain text. */
+#define _POSIX_C_SOURCE 200809L
 #include "rt.h"
+#include "rt_art.h"
 #include "rt_width.h"
 #include <errno.h>
+#include <math.h>
 #include <poll.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 
 #define MARKS 3 /* combining marks kept for each cell */
@@ -140,6 +144,112 @@ static void set_cell(int x, int y, Cell c) {
     row[x] = c;
 }
 
+static void art_cell(int x, int y, uint8_t ink, uint32_t bg, uint32_t fg) {
+    if (x < 0 || x >= W || y < 0 || y >= H) return;
+    Cell c = blank(fg, bg, 0);
+    c.cp = (unsigned char)ART_GLYPHS[ink & 7];
+    set_cell(x, y, c);
+}
+
+static void violet(int x, int y, uint8_t cell) {
+    if (cell < 8) return;
+    unsigned level = cell >> 3;
+    uint32_t fg = level < 6 ? 0x50366d : level < 18 ? 0xbda0ec : 0x251536;
+    art_cell(x, y, cell, VIOLET_RAMP[level], fg);
+}
+
+/* The homepage fit, in its source-cell coordinates. Undo the projection,
+ * rotate, then restore the projection before taking the source cell. */
+void rt_galaxy(int32_t x, int32_t y, int32_t scale, int32_t angle, int32_t left, int32_t top, int32_t bottom) {
+    if (!back || scale <= 0) return;
+    const double ca = -.5877852523, sa = .8090169944, tilt = .60;
+    const double cx = 1262.0 * GALAXY_W / 2600, cy = 1722.0 * GALAXY_H / 3900;
+    const double cw = 683.0 / GALAXY_W, ch = 1024.0 / GALAXY_H;
+    double theta = angle * .001, ct = cos(theta), st = sin(theta);
+    double step = cw * 1000 / scale;
+    double ax = (ca * (ca * ct + sa * st / tilt) - sa * (ca * st * tilt - sa * ct)) * step / cw;
+    double bx = (ca * (sa * ct - ca * st / tilt) - sa * (sa * tilt * st + ca * ct)) * 2 * step / cw;
+    double ay = (sa * (ca * ct + sa * st / tilt) + ca * (ca * st * tilt - sa * ct)) * step / ch;
+    double by = (sa * (sa * ct - ca * st / tilt) + ca * (sa * tilt * st + ca * ct)) * 2 * step / ch;
+    if (left < 0) left = 0;
+    if (top < 0) top = 0;
+    if (bottom > H) bottom = H;
+    for (int sy = top; sy < bottom; sy++) {
+        double dx = left + .5 - x * .001, dy = sy + .5 - y * .001;
+        double u = cx + ax * dx + bx * dy, v = cy + ay * dx + by * dy;
+        for (int sx = left; sx < W; sx++, u += ax, v += ay) {
+            if (u >= 0 && u < GALAXY_W && v >= 0 && v < GALAXY_H)
+                violet(sx, sy, GALAXY[(int)v * GALAXY_W + (int)u]);
+        }
+    }
+}
+
+static uint32_t shade(uint32_t c, unsigned light) {
+    return (((c >> 16) & 255) * light / 16 << 16) |
+           (((c >> 8) & 255) * light / 16 << 8) | ((c & 255) * light / 16);
+}
+
+void rt_wordmark_shade(int32_t x, int32_t y, int32_t large, int32_t strength) {
+    int w = large ? LARGE_W : SMALL_W, h = large ? LARGE_H : SMALL_H;
+    for (int sy = y - 3; sy < y + h + 3; sy++) for (int sx = x - 7; sx < x + w + 7; sx++) {
+        if (sx < 0 || sx >= W || sy < 0 || sy >= H) continue;
+        int dx = abs(2 * (sx - x) - w + 1) - w + 4;
+        int dy = abs(2 * (sy - y) - h + 1) - h + 2;
+        int edge = (dx > 0 ? dx : 0) + (dy > 0 ? dy * 2 : 0);
+        int dim = (16 - edge) * strength / 1000;
+        if (dim <= 0) continue;
+        Cell *c = &back[(size_t)sy * W + sx];
+        if (dim >= 14) *c = blank(0, 0, 0);
+        else {
+            c->fg = shade(c->fg, 16 - dim);
+            c->bg = shade(c->bg, 16 - dim);
+        }
+    }
+}
+
+void rt_wordmark(int32_t x, int32_t y, int32_t large, int32_t from_x, int32_t from_y, int32_t flight) {
+    const uint8_t *mask = large ? LARGE : SMALL;
+    int w = large ? LARGE_W : SMALL_W, h = large ? LARGE_H : SMALL_H;
+    for (int j = 0; j < h; j++) for (int i = 0; i < w; i++) {
+        uint8_t cell = mask[j * w + i];
+        if (!cell) continue;
+        int sx = x + i, sy = y + j, level = cell >> 3;
+        if (flight < 1200) {
+            double p = (flight - ((i * 17 + j * 61) % 300)) / 690.0;
+            if (p <= 0) continue;
+            if (p < 1) {
+                double q = 1 - (1 - p) * (1 - p) * (1 - p);
+                double arc = sin(p * 3.14159265);
+                sx = lround(from_x + (sx - from_x) * q + arc * (j - h / 2) * 1.8);
+                sy = lround(from_y + (sy - from_y) * q + arc * (8 - (i % 17)) * .6);
+                level = 4 + (int)((level - 4) * q);
+            }
+            int beam = (flight - 758) * (w + 26) / 244 - 14;
+            int d = abs(i + j - beam);
+            if (d < 6) level += (7 - d) / 2;
+            if (level > 12) level = 12;
+        }
+        art_cell(sx, sy, cell, GOLD_RAMP[level], level < 6 ? 0xe0ab58 : 0x36200e);
+    }
+}
+
+void rt_emblem(int32_t x, int32_t y, int32_t n, int32_t trail) {
+    static const uint8_t core[] = {0, 22, 26, 28, 23, 14, 6, 3};
+    if (n < 0) n = 0;
+    if (n > 8) n = 8;
+    if (trail >= 2 && trail <= 6) {
+        int a = trail + 1;
+        violet(x, y, core[a] * 8 + (GALAXY[25 * GALAXY_W + 20 + a] & 7));
+        return;
+    }
+    for (int i = 0; i < n; i++) {
+        int a = trail ? (3 + (n > 5 ? 5 : n) - 1 - i) : i;
+        if (a < 0) a = 0;
+        uint8_t cell = GALAXY[25 * GALAXY_W + 20 + a];
+        violet(x + i, y, core[a] * 8 + (cell & 7));
+    }
+}
+
 /* Draw text at x,y in at most max_w columns. Returns the columns used. */
 int32_t rt_screen_put(int32_t x, int32_t y, const uint8_t *text, size_t len,
                       uint32_t fg, uint32_t bg, int32_t attrs, int32_t max_w) {
@@ -216,8 +326,15 @@ static void put_goto(int x, int y) {
 }
 
 /* Send the difference. A cursor that is off the screen is hidden. */
-void rt_screen_present(int32_t cx, int32_t cy) {
-    if (!back) return;
+static int64_t mono_us(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (int64_t)t.tv_sec * 1000000 + t.tv_nsec / 1000;
+}
+
+int64_t rt_screen_present(int32_t cx, int32_t cy) {
+    if (!back) return 0;
+    int64_t start = mono_us();
     if (cx < 0 || cy < 0 || cx >= W || cy >= H) cx = cy = -1;
     static const char begin[] = "\x1b[?2026h\x1b[?25l";
     out.len = 0;
@@ -249,7 +366,7 @@ void rt_screen_present(int32_t cx, int32_t cy) {
             pen = b->width == 1 && b->cp < 0x1100 && !b->mark[0] ? x + 1 : -1;
         }
     }
-    if (out.len == empty && cx == cur_x && cy == cur_y) return;
+    if (out.len == empty && cx == cur_x && cy == cur_y) return 0;
     if (cx >= 0) {
         put_goto(cx, cy);
         buf_str(&out, "\x1b[?25h");
@@ -258,6 +375,19 @@ void rt_screen_present(int32_t cx, int32_t cy) {
     cur_y = cy;
     buf_str(&out, "\x1b[?2026l");
     rt_write_all(STDOUT_FILENO, out.ptr, out.len);
+    int64_t elapsed = mono_us() - start;
+    static int checked;
+    static FILE *log;
+    if (!checked) {
+        const char *path = getenv("MILKMAN_FRAME_LOG");
+        if (path && *path) log = fopen(path, "w");
+        checked = 1;
+    }
+    if (log) {
+        fprintf(log, "%lld %zu %lld\n", (long long)start, out.len, (long long)elapsed);
+        fflush(log);
+    }
+    return elapsed;
 }
 
 void rt_write_all(int fd, const void *data, size_t len) {

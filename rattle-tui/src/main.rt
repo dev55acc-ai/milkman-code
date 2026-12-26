@@ -13,7 +13,7 @@ mod layout;
 mod markdown;
 mod mention;
 mod modal;
-mod orbit;
+mod scene;
 mod protocol;
 mod rows;
 mod secret;
@@ -24,33 +24,44 @@ mod table;
 mod theme;
 mod tools;
 mod viewport;
+mod workbench;
 
 use std::process::ExitCode;
 
-const VERSION: &str = "0.5.0";
+const VERSION: &str = "0.6.0";
 
 const HELP: &str = "milkman-rattle: MilkMan in your terminal
 
-usage: milkman-rattle [--server URL] [--password PASSWORD]
+usage: milkman-rattle [--no-intro] [--server URL] [--password PASSWORD]
 
   --server URL         use a running server instead of starting a private one
                        (or set OPENCODE_SERVER_URL); loopback addresses only
   --password PASSWORD  its password; OPENCODE_PASSWORD is safer, since other
                        users can read command lines
+  --no-intro           open on Home (also MILKMAN_NO_INTRO=1)
   --version            print the version
   --help               print this
 
 MILKMAN_BIN chooses the milkman program that is started. Otherwise it is found
-on PATH or in ~/.local/bin.
+on PATH or in ~/.local/bin. MILKMAN_REDUCED_MOTION=1 turns off decorative motion.
 ";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().collect();
-    let mut options = app::Options { server: env("OPENCODE_SERVER_URL"), password: env("OPENCODE_PASSWORD").unwrap_or_default() };
+    let mut options = app::Options {
+        server: env("OPENCODE_SERVER_URL"), password: env("OPENCODE_PASSWORD").unwrap_or_default(),
+        no_intro: env("MILKMAN_NO_INTRO").as_deref() == Some("1"),
+        reduced: env("MILKMAN_REDUCED_MOTION").as_deref() == Some("1"),
+    };
     let mut i = 1;
     while i < args.len() {
         let value = args.get(i + 1).cloned();
         match (args[i].as_str(), value) {
+            ("--no-intro", _) => {
+                options.no_intro = true;
+                i += 1;
+                continue;
+            }
             ("--help", _) | ("-h", _) => {
                 print!("{}", HELP);
                 return ExitCode::SUCCESS;

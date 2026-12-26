@@ -142,6 +142,51 @@ static void test_account(void) {
     fetch_stop();
 }
 
+static void test_render(void) {
+    FILE *output = tmpfile();
+    int saved = dup(STDOUT_FILENO);
+    CHECK(output && saved >= 0);
+    if (!output || saved < 0) return;
+    fflush(stdout);
+    CHECK(dup2(fileno(output), STDOUT_FILENO) == STDOUT_FILENO);
+
+    rt_screen_resize(1, 1);
+    rt_screen_clear(0);
+    rt_galaxy(3500, 500, 1000, 0, 0, 0, 1);
+    rt_screen_present(-1, -1);
+    off_t first = lseek(STDOUT_FILENO, 0, SEEK_CUR);
+    rt_screen_clear(0);
+    /* The reflected screen sample after a half-turn is the very same source
+       cell, including its character, so the renderer has nothing to transmit. */
+    rt_galaxy(-2500, 500, 1000, 3142, 0, 0, 1);
+    rt_screen_present(-1, -1);
+    off_t rotated = lseek(STDOUT_FILENO, 0, SEEK_CUR);
+    rt_screen_clear(0);
+    rt_galaxy(3500, 500, 1000, 0, 1, 0, 1);
+    rt_screen_present(-1, -1);
+    off_t clipped = lseek(STDOUT_FILENO, 0, SEEK_CUR);
+    rt_screen_present(-1, -1);
+    off_t idle = lseek(STDOUT_FILENO, 0, SEEK_CUR);
+    rt_screen_resize(2, 1);
+    rt_screen_clear(0);
+    rt_wordmark(-3, 0, 1, 0, 0, 1000);
+    rt_wordmark_shade(-3, 0, 1, 850);
+    rt_emblem(1, 0, 8, 0);
+    rt_screen_present(-1, -1);
+
+    CHECK(dup2(saved, STDOUT_FILENO) == STDOUT_FILENO);
+    close(saved);
+    CHECK(first > 40 && rotated == first && clipped > rotated && idle == clipped);
+    rewind(output);
+    char bytes[1024] = {0};
+    CHECK(fread(bytes, 1, sizeof bytes - 1, output) > 0);
+    const char *clear = strstr(bytes, "\x1b[2J");
+    const char *second = clear ? strstr(clear + 4, "\x1b[2J") : NULL;
+    CHECK(second && !strstr(second + 4, "\x1b[2J"));
+    CHECK(clear && clipped > 0 && clipped < (off_t)sizeof bytes && memchr(bytes, 'J', (size_t)clipped) == clear + 3);
+    fclose(output);
+}
+
 int main(void) {
     int st;
     const char *chunked =
@@ -240,6 +285,7 @@ int main(void) {
 
     test_files();
     test_account();
+    test_render();
     printf("%d checks, %d failed\n", ran, failed);
     return failed != 0;
 }

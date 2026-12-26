@@ -41,6 +41,7 @@ class Mock(ThreadingHTTPServer):
         self.plugins = [{"source": {"type": "builtin"}, "state": {"status": "active"}, "id": f"b{i}"} for i in range(3)]
         self.providers = [{"id": "p", "name": "Mock AI", "activation": "enabled", "settings": {"apiKey": "sk-S3cret"}},
                           {"id": "q", "name": "Off AI", "activation": "disabled"}]
+        self.models = None
         self.down = False  # refuse the event stream
         self.done = threading.Event()
         self.stop = threading.Event()
@@ -124,6 +125,8 @@ class Mock(ThreadingHTTPServer):
             return
         elif text == "edit":
             self.edit()
+        elif text == "Polish the argument parser":
+            self.coding_turn()
         elif text == "markdown":
             for i in range(0, len(MARKDOWN), 7):  # cuts marks and fences anywhere
                 self.event("session.text.delta", delta=MARKDOWN[i : i + 7], **m)
@@ -171,6 +174,38 @@ class Mock(ThreadingHTTPServer):
         self.event("session.tool.input.started", id="call_s", name="shell")
         self.event("session.tool.called", id="call_s", input={"command": "make"})
         self.event("session.tool.success", id="call_s", metadata={"exit": 2}, content=[{"type": "text", "text": "boom\n"}, {"type": "text", "text": "Exit code: 2"}])
+
+    def tool(self, key, name, input):
+        self.event("session.tool.input.started", id=key, name=name)
+        self.event("session.tool.called", id=key, input=input)
+
+    def tool_result(self, key, text):
+        self.event("session.tool.success", id=key, content=[{"type": "text", "text": text}])
+
+    def coding_turn(self):
+        self.event("session.agent.selected", agent="build")
+        self.event("session.renamed", title="Argument parser hardening")
+        self.event("session.text.ended", assistantMessageID="msg_plan", ordinal=0,
+                   text="## Parser boundary\n**Two flags** could swallow the next option. Keep `--` as a delimiter.")
+        task = {"agent": "explore", "description": "Trace parser callers", "prompt": "Check who uses parse_args"}
+        self.tool("call_child", "subagent", task)
+        self.child("ses_trace", "explore", "Trace parser callers")
+        self.tool_result("call_child", "The subagent is working in the background (sessionID: ses_trace).\nDO NOT sleep, poll, or duplicate this subagent's work.")
+        self.tool("call_cases", "edit", {"path": "tests/args.rs", "oldString": "", "newString": 'assert_eq!(parse(["--", "-q"]).args, ["-q"]);'})
+        self.tool_result("call_cases", "Added a regression case")
+        old = 'fn parse(args: &[&str]) -> Command {\n    let mut command = Command::default();\n    command.args.extend(args);\n    command\n}'
+        new = 'fn parse(args: &[&str]) -> Command {\n    let mut command = Command::default();\n    let mut literal = false;\n    for arg in args.iter().copied() {\n        match (literal, arg) {\n            (false, "--") => literal = true,\n            (false, "-q") => command.quiet = true,\n            (_, value) => command.args.push(value),\n        }\n    }\n    command\n}'
+        self.tool("call_parser", "edit", {"path": "src/args.rs", "oldString": old, "newString": new})
+        time.sleep(.24)
+        self.tool_result("call_parser", "Edited src/args.rs")
+        self.event("session.text.ended", sessionID="ses_trace", assistantMessageID="msg_trace", ordinal=0,
+                   text="Only the CLI calls this parser. The config reader is separate.")
+        self.child_done("ses_trace")
+        self.tool("call_test", "shell", {"command": "cargo test --test args"})
+        self.tool_result("call_test", "test result: ok. 4 passed; 0 failed")
+        self.event("session.text.ended", assistantMessageID="msg_result", ordinal=0,
+                   text="## Verified\nValues after `--` stay literal. All four argument tests pass.")
+        self.event("session.usage.updated", cost=.0116, tokens={"input": 4150, "output": 687})
 
     def ask_form(self):
         fields = [
@@ -310,8 +345,11 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(status)
         if status != 204:
             self.send_header("Content-Length", str(len(data)))
-        self.end_headers()
-        self.wfile.write(data)
+        try:
+            self.end_headers()
+            self.wfile.write(data)
+        except (BrokenPipeError, ConnectionResetError):
+            pass  # a PTY can close while session creation is on its way back
 
     def handle_one(self):
         s = self.server
@@ -388,6 +426,8 @@ class Handler(BaseHTTPRequestHandler):
             known = {k: s.sessions[sid][k] for k in ("title", "agent") if s.sessions.get(sid, {}).get(k)}
             return self.answer(200, {"data": {"id": sid, "cost": 0.5, "tokens": tokens, **known}})
         if self.path == "/api/model":
+            if s.models is not None:
+                return self.answer(200, {"data": s.models})
             many = [{"id": f"m{i}", "providerID": "mock", "name": f"Model {i}", "limit": {"context": 200000}, "cost": [{"input": 3, "output": 15}]} for i in range(500)]
             many.append({"id": "vendor/model-x", "providerID": "mock", "name": "Model X", "cost": [{"input": 0, "output": 0}]})
             return self.answer(200, {"data": many})

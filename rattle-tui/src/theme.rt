@@ -19,6 +19,10 @@ pub const ADD_BG: u32 = 0x0c2113;
 pub const DEL_BG: u32 = 0x2b1013;
 pub const PICK: u32 = 0x35294f; // the chosen row in a list
 pub const INK: u32 = 0x120e04; // text on gold
+pub const BRASS: u32 = 0x8e703e;
+pub const SHADOW: u32 = 0x49351e;
+pub const PROMPT_BG: u32 = 0x120f0a;
+pub const USER_BG: u32 = 0x1d1710;
 
 // Code. Keywords are VIOLET and numbers GOLD.
 pub const IDENT: u32 = 0xf4f4f5;

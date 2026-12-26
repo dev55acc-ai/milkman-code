@@ -5,6 +5,7 @@ use crate::ffi;
 use crate::markdown;
 use crate::markdown::State as Mark;
 use crate::rows::{clean, wrap, Row, Span};
+use crate::subagent::Status;
 use crate::theme;
 use crate::tools::Card;
 
@@ -51,7 +52,7 @@ impl Block {
         self.width = width;
         self.rows.clear();
         match &self.card {
-            Some(card) => self.rows = card.layout(self.state == State::Failed, open || self.kind == Kind::Diff, width),
+            Some(card) => self.rows = card.layout(self.state == State::Failed, self.state == State::Running, open || self.kind == Kind::Diff, width),
             None => self.extend(),
         }
     }
@@ -73,7 +74,8 @@ impl Block {
         let mut lines = Vec::new();
         wrap(&self.text, from, self.width, &mut lines);
         for (from, to) in lines {
-            let mut row = Row::new(from, Mark::new(), theme::BG);
+            let bg = if self.kind == Kind::User { theme::USER_BG } else { theme::BG };
+            let mut row = Row::new(from, Mark::new(), bg);
             row.spans.push(Span { from, to, lit: String::new(), fg, bg: theme::BG, attrs });
             self.rows.push(row);
         }
@@ -93,28 +95,93 @@ impl Block {
 
 pub struct Viewport {
     blocks: Vec<Block>,
+    hidden: usize,
     top: usize,
     follow: bool,
     width: usize,
     height: usize,
     open: bool, // cards show everything
+    pub edit_rev: usize,
+}
+
+pub struct Edit {
+    pub path: String,
+    pub plus: usize,
+    pub minus: usize,
+    pub running: bool,
+    pieces: Vec<(usize, usize)>,
 }
 
 const GUTTER: usize = 3;
 
 impl Viewport {
     pub fn new() -> Viewport {
-        Viewport { blocks: Vec::new(), top: 0, follow: true, width: 80, height: 20, open: false }
+        Viewport { blocks: Vec::new(), hidden: 0, top: 0, follow: true, width: 80, height: 20, open: false, edit_rev: 1 }
     }
 
     pub fn is_empty(&self) -> bool {
-        self.blocks.is_empty()
+        self.blocks.len() == self.hidden
     }
 
     pub fn clear(&mut self) {
         self.blocks.clear();
+        self.hidden = 0;
         self.top = 0;
         self.follow = true;
+        self.edit_rev += 1;
+    }
+
+    /// Clear the screen while keeping the session's edit history and live card IDs.
+    pub fn clear_display(&mut self) {
+        self.hidden = self.blocks.len();
+        self.top = 0;
+        self.follow = true;
+        self.edit_rev += 1;
+    }
+
+    pub fn edits(&self, folder: &str) -> Vec<Edit> {
+        let mut paths = std::collections::HashMap::new();
+        let mut edits: Vec<Edit> = Vec::new();
+        let root = format!("{}/", folder.trim_end_matches('/'));
+        for (i, b) in self.blocks.iter().enumerate().rev() {
+            if b.kind != Kind::Tool || b.state == State::Failed {
+                continue;
+            }
+            if let Some(card) = &b.card {
+                for (k, change) in card.changes.iter().enumerate() {
+                    let path = if folder.is_empty() { change.path.as_str() } else { change.path.strip_prefix(&root).unwrap_or(change.path.as_str()) };
+                    let path = path.trim_start_matches("./");
+                    let at = match paths.get(path) {
+                        Some(n) => *n,
+                        None => {
+                            let n = edits.len();
+                            paths.insert(path.to_string(), n);
+                            edits.push(Edit { path: path.to_string(), plus: 0, minus: 0, running: false, pieces: Vec::new() });
+                            n
+                        }
+                    };
+                    let edit = &mut edits[at];
+                    edit.plus += change.plus;
+                    edit.minus += change.minus;
+                    edit.running |= b.state == State::Running;
+                    edit.pieces.push((i, k));
+                }
+            }
+        }
+        edits
+    }
+
+    pub fn diff_rows(&self, edit: &Edit, width: usize) -> Vec<Row> {
+        let mut rows = Vec::new();
+        for (i, k) in edit.pieces.iter() {
+            if let Some(card) = &self.blocks[*i].card {
+                if !rows.is_empty() {
+                    rows.push(Row::of(Vec::new(), theme::BG));
+                }
+                card.diff_rows(*k, width, &mut rows);
+            }
+        }
+        rows
     }
 
     pub fn push(&mut self, kind: Kind, key: &str, text: &str) {
@@ -141,6 +208,10 @@ impl Viewport {
         };
         block.lay(self.width, self.open);
         self.blocks.insert(at, block);
+        if at < self.hidden {
+            self.edit_rev += 1;
+            self.hidden += 1;
+        }
     }
 
     // Events nearly always refer to a recent block, so search from the end.
@@ -162,16 +233,16 @@ impl Viewport {
     /// Add streamed text to the block with this key, creating it if needed.
     pub fn stream(&mut self, kind: Kind, key: &str, more: &str) {
         match self.find(key) {
-            Some(i) => self.blocks[i].append(&clean(more)),
-            None => self.push(kind, key, more),
+            Some(i) if i >= self.hidden => self.blocks[i].append(&clean(more)),
+            _ => self.push(kind, key, more),
         }
     }
 
     /// Set a block's whole and final text, creating it if needed.
     pub fn replace(&mut self, kind: Kind, key: &str, text: &str) {
         let i = match self.find(key) {
-            Some(i) => i,
-            None => {
+            Some(i) if i >= self.hidden => i,
+            _ => {
                 self.push(kind, key, "");
                 self.blocks.len() - 1
             }
@@ -193,6 +264,9 @@ impl Viewport {
 
     /// Set a tool's card, creating it if needed. A nameless one keeps its old name.
     pub fn tool(&mut self, key: &str, card: Card) {
+        if !card.changes.is_empty() {
+            self.edit_rev += 1;
+        }
         match self.find(key) {
             Some(i) => {
                 let width = self.width;
@@ -204,6 +278,9 @@ impl Viewport {
                         card.name = old.name.clone();
                     }
                 }
+                if b.card.as_ref().map_or(false, |c| !c.changes.is_empty()) {
+                    self.edit_rev += 1;
+                }
                 b.card = Some(card);
                 b.lay(width, open);
             }
@@ -214,7 +291,7 @@ impl Viewport {
         }
     }
 
-    pub fn tool_done(&mut self, key: &str, ok: bool, output: &str) {
+    pub fn tool_done(&mut self, key: &str, ok: bool, output: &str) -> String {
         if self.find(key).is_none() {
             self.tool(key, Card::new("tool", ""));
         }
@@ -222,11 +299,35 @@ impl Viewport {
             let width = self.width;
             let open = self.open;
             let b = &mut self.blocks[i];
+            let mut child = String::new();
             if let Some(card) = &mut b.card {
                 card.output(output);
+                child = card.child.clone();
+                if !card.changes.is_empty() {
+                    self.edit_rev += 1;
+                }
             }
             b.state = if ok { State::Done } else { State::Failed };
             b.lay(width, open);
+            return child;
+        }
+        String::new()
+    }
+
+    pub fn child_update(&mut self, child: &str, status: Status, answer: &str) {
+        if child.is_empty() {
+            return;
+        }
+        for b in self.blocks.iter_mut().rev() {
+            if let Some(card) = &mut b.card {
+                if card.child == child {
+                    card.child_state = Some(status);
+                    if !answer.is_empty() {
+                        card.answer = clean(answer);
+                    }
+                    b.lay(self.width, self.open);
+                }
+            }
         }
     }
 
@@ -246,7 +347,7 @@ impl Viewport {
         self.open = !self.open;
         let width = self.width;
         let open = self.open;
-        for b in self.blocks.iter_mut() {
+        for b in self.blocks[self.hidden..].iter_mut() {
             if b.kind == Kind::Tool {
                 b.lay(width, open);
             }
@@ -256,6 +357,7 @@ impl Viewport {
     /// Bring in history from the server. Blocks that are already here are updated in
     /// place and missing ones go in where they belong, so nothing shows twice.
     pub fn merge(&mut self, entries: Vec<Entry>) {
+        self.edit_rev += 1;
         let empty = self.blocks.is_empty();
         let mut at = 0; // just after the last block that history accounted for
         for e in entries {
@@ -319,6 +421,9 @@ impl Viewport {
         let open = self.open;
         for b in self.blocks.iter_mut() {
             if b.kind == Kind::Tool && b.state == State::Running {
+                if b.card.as_ref().map_or(false, |c| !c.changes.is_empty()) {
+                    self.edit_rev += 1;
+                }
                 b.state = State::Failed;
                 b.lay(width, open);
             }
@@ -327,7 +432,7 @@ impl Viewport {
 
     fn total(&self) -> usize {
         let mut n = 0;
-        for b in self.blocks.iter() {
+        for b in self.blocks[self.hidden..].iter() {
             n += b.height();
         }
         n
@@ -348,7 +453,7 @@ impl Viewport {
         let mut anchor = None;
         if !self.follow {
             let mut row = 0;
-            for (i, b) in self.blocks.iter().enumerate() {
+            for (i, b) in self.blocks.iter().enumerate().skip(self.hidden) {
                 if self.top < row + b.height() {
                     let n = self.top - row;
                     // A card has no offsets, so its own row number stands in.
@@ -361,12 +466,12 @@ impl Viewport {
         }
         self.width = width;
         let open = self.open;
-        for b in self.blocks.iter_mut() {
+        for b in self.blocks[self.hidden..].iter_mut() {
             b.lay(width, open);
         }
         if let Some((i, at, past)) = anchor {
             let mut row = 0;
-            let mut k = 0;
+            let mut k = self.hidden;
             while k < i {
                 row += self.blocks[k].height();
                 k += 1;
@@ -423,22 +528,42 @@ impl Viewport {
     }
 
     pub fn draw(&mut self, y: usize, now: i64) {
-        let max = self.max_top();
-        if self.follow || self.top >= max {
-            self.top = max;
-            self.follow = true;
+        if self.follow {
+            let mut left = self.height;
+            let mut total = 0;
+            let mut start = self.blocks.len();
+            while start > self.hidden && total < left {
+                start -= 1;
+                total += self.blocks[start].height();
+            }
+            left = left.min(total);
+            let mut skip = total - left;
+            let mut at = y;
+            for b in self.blocks[start..].iter() {
+                for i in skip..b.rows.len() {
+                    draw_line(b, i, at, self.width, now);
+                    at += 1;
+                }
+                if skip < b.height() {
+                    at += 1;
+                }
+                skip = 0;
+            }
+            return;
         }
-        let bottom = self.top + self.height;
+        let max = self.max_top();
+        let top = self.top.min(max);
+        let bottom = top + self.height;
         let mut row = 0;
-        for b in self.blocks.iter() {
+        for b in self.blocks[self.hidden..].iter() {
             if row >= bottom {
                 break;
             }
             let n = b.rows.len();
-            if row + n > self.top {
-                let mut i = if self.top > row { self.top - row } else { 0 };
+            if row + n > top {
+                let mut i = top.saturating_sub(row);
                 while i < n && row + i < bottom {
-                    draw_line(b, i, y + row + i - self.top, self.width, now);
+                    draw_line(b, i, y + row + i - top, self.width, now);
                     i += 1;
                 }
             }
@@ -467,7 +592,11 @@ fn draw_line(b: &Block, i: usize, y: usize, width: usize, now: i64) {
             }
         }
     };
-    ffi::put(1, y, mark, mark_color, theme::BG, theme::BOLD, 1);
+    if b.kind == Kind::User {
+        ffi::put(0, y, "▌> ", theme::GOLD, theme::USER_BG, theme::BOLD, 3);
+    } else {
+        ffi::put(1, y, mark, mark_color, theme::BG, theme::BOLD, 1);
+    }
     b.rows[i].draw(&b.text, GUTTER, y, width);
 }
 
@@ -479,4 +608,3 @@ pub fn spinner(now: i64) -> &'static str {
         _ => "\\",
     }
 }
-
