@@ -1,0 +1,9 @@
+.toolchain/
+build/
+milkman-rattle
+*.o
+*.rto
+*.rtb
+*.rtg
+*.rti
+*.rtc
